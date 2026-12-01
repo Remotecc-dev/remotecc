@@ -344,6 +344,21 @@ ARTIFACT_HINT = ("The user reads this chat in the RemoteCC phone app or at remot
 NOTIFY_HINT = (" End every reply with one last line `⤷ <summary>`: at most ~120 characters, in the user's language — what you "
                "did and, if anything, what the user needs to do next. Their phone shows that line as the notification.")
 
+def delegate_hint():
+    """Claude turns: handing one task to another agent on this Mac (the answer comes back into this chat)."""
+    tools = []
+    if CONFIG.get("codex"):
+        tools.append(f"Codex: `{CONFIG['codex']} exec --skip-git-repo-check -s read-only - <<'EOF' … EOF` (add `-s workspace-write` "
+                     "only when the task is to change files)")
+    if CONFIG.get("agy"):
+        tools.append(f"agy (Gemini): `{CONFIG['agy']} --print=\"…\"`")
+    if not tools:
+        return ""
+    return (" When the user asks to give a task to another agent (\"ask/giao cho Codex …\", \"hỏi agy/Gemini …\"), run it in this folder "
+            "with " + "; ".join(tools) + ". Pass the context it needs in the prompt (it can't see this chat), wait for it, then "
+            "report its answer in your reply and say which agent did it.")
+
+
 SECRET_HINT = (" Secrets: the user keeps passwords/API keys/tokens in the RemoteCC vault on this Mac. `remotecc-secret list` shows the "
                "names (never values). Use one without printing it: `X=$(remotecc-secret get NAME) cmd`, `eval \"$(remotecc-secret env NAME)\"`, or "
                "`remotecc-secret run NAME -- cmd`; never echo, log, commit or write a value to a file you show. If you need one that isn't "
@@ -525,6 +540,7 @@ def parse_session(path):
 
 
 _uploaded = {}  # session id → mtime uploaded
+_uploaded_titles = {}  # session id → its title (a chat that switched agent keeps the first session's name)
 _fork_ids = set()  # side-branch sessions: never listed (their output lives in the request doc)
 CHILDREN = tunnel_mod.DIR / "children.json"  # sub-session id → parent session id
 
@@ -534,6 +550,93 @@ def children():
         return json.loads(CHILDREN.read_text())
     except (OSError, ValueError):
         return {}
+
+
+CHAINS = tunnel_mod.DIR / "chains.json"  # session id → the session it continues in the same chat (agent switched mid-chat)
+
+
+def chains():
+    try:
+        return json.loads(CHAINS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def add_chain(new, prev):
+    if not new or not prev or new == prev:
+        return
+    m = chains()
+    m[new] = prev
+    CHAINS.parent.mkdir(parents=True, exist_ok=True)
+    CHAINS.write_text(json.dumps(m))
+
+
+def chain_back(sid, limit=8):
+    """sid and the sessions before it in the same chat, newest first."""
+    out, m = [sid], chains()
+    while len(out) < limit and m.get(out[-1]) and m[out[-1]] not in out:
+        out.append(m[out[-1]])
+    return out
+
+
+def session_agent(sid):
+    return "codex" if codex_file(sid) else "agy" if agy_file(sid) else "claude"
+
+
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy (Gemini)"}
+
+
+def handoff_brief(sid, cwd, to, max_turns=12, cut=700):
+    """What the next agent needs to carry on: the goal, the last exchanges of the chat (all agents in it), what changed
+    in the folder. Built from the transcripts — no model call, so the switch is instant."""
+    turns = []
+    for s_id in chain_back(sid):
+        agent = session_agent(s_id)
+        p = codex_file(s_id) if agent == "codex" else agy_file(s_id) if agent == "agy" else next(PROJECTS.glob(f"*/{s_id}.jsonl"), None)
+        try:
+            s = (parse_codex(p) if agent == "codex" else parse_agy(p) if agent == "agy" else parse_session(p)) if p else None
+        except Exception:
+            s = None
+        if s:
+            turns = [(agent, {**x, "text": strip_handoff(x["text"]) if x["role"] == "user" else x["text"]}) for x in s["turns"]] + turns
+    if not turns:
+        return ""
+    goal = next((x["text"] for _, x in turns if x["role"] == "user" and x["text"].strip()), "")
+    def short(t, n=cut):
+        t = re.sub(r"\n{3,}", "\n\n", (t or "").strip())
+        return t if len(t) <= n else t[: n // 2] + " … " + t[-n // 2:]
+    recent = "\n\n".join(f"[{'Người dùng' if x['role'] == 'user' else AGENT_NAMES.get(a, a)}] {short(x['text'])}"
+                          for a, x in turns[-max_turns:] if x["text"].strip())
+    git = ""
+    try:
+        st = subprocess.run(["git", "status", "--short"], cwd=cwd, capture_output=True, text=True, timeout=5).stdout.strip()
+        ds = subprocess.run(["git", "diff", "--stat"], cwd=cwd, capture_output=True, text=True, timeout=5).stdout.strip()
+        git = "\n".join(x for x in (st[:1500], ds[-800:]) if x)
+    except Exception:
+        pass
+    frm = AGENT_NAMES.get(session_agent(sid), "agent trước")
+    return (f"[Bàn giao: chat này vừa chuyển từ {frm} sang {AGENT_NAMES.get(to, to)}. Bạn làm tiếp công việc trong cùng thư mục "
+            f"{cwd}; đọc quy tắc dự án (CLAUDE.md / AGENTS.md) nếu có. Đây là bối cảnh, không phải yêu cầu mới.]\n\n"
+            f"Mục tiêu ban đầu:\n{short(goal, 500)}\n\nTrao đổi gần nhất:\n{recent}\n\n"
+            + (f"Thay đổi đang có trong thư mục (git):\n{git}\n\n" if git else "")
+            + "--- Tin mới của người dùng (làm theo tin này):\n")
+
+
+_switch_from = {}  # request id → the session the chat switched away from (linked to the new session when it starts)
+HANDOFF_END = "--- Tin mới của người dùng (làm theo tin này):\n"
+
+
+def link_switch(rid, new_sid):
+    prev = _switch_from.get(rid)
+    if prev and new_sid and new_sid != prev and chains().get(new_sid) != prev:
+        add_chain(new_sid, prev)
+
+
+def strip_handoff(text):
+    """The new session's first message starts with the hand-over brief: the chat shows only what the user typed."""
+    if text.startswith("[Bàn giao:") and HANDOFF_END in text:
+        return text.rsplit(HANDOFF_END, 1)[1]
+    return text
 
 
 SESSION_DIRS = tunnel_mod.DIR / "session-dirs.json"  # session id → extra folders (--add-dir) from its environment
@@ -908,6 +1011,8 @@ def upload_session(uid, sid, p, mtime, key, limit, agent="claude"):
             lines = x["text"].split("\n")
             uploads = [l[len("🖼path:"):] for l in lines if l.startswith("🖼path:")]
             body = "\n".join(l for l in lines if not l.startswith("🖼path:"))
+            if x["role"] == "user":
+                body = strip_handoff(body)
             text = redact(body[:mt]) + ("…" if len(body) > mt else "")
             if x["role"] == "assistant":
                 text = attach_images(uid, text)  # 🖼 lines after the cut, never truncated
@@ -917,7 +1022,13 @@ def upload_session(uid, sid, p, mtime, key, limit, agent="claude"):
             return text.strip()
         turns = [{"role": x["role"], "text": shown(x), "ts": x["ts"], **({"cost": round(x["cost"], 4)} if x.get("cost") else {})}
                  for x in s["turns"][-CONFIG["max_turns"]:]]
-        doc = {"title": redact(s["title"]), "cwd": s["cwd"], "project": pathlib.Path(s["cwd"]).name or s["cwd"],
+        title = s["title"]
+        if chains().get(sid):   # agent switched mid-chat: keep the chat's own name, not the hand-over brief
+            root = chain_back(sid)[-1]
+            title = (_uploaded_titles.get(root) or strip_handoff(title)).strip() or title
+        else:
+            _uploaded_titles[sid] = title
+        doc = {"title": redact(title), "cwd": s["cwd"], "project": pathlib.Path(s["cwd"]).name or s["cwd"],
                "machine": CONFIG["machine"], "machineLabel": CONFIG["label"] or CONFIG["machine"], "turnCount": len(s["turns"]), "transcript": turns,
                # Last real message, not file mtime: CLIs rewrite/touch old transcripts (resume, title, snapshots).
                "editedAt": last_at(s) or dt.datetime.fromtimestamp(mtime, dt.timezone.utc),
@@ -927,6 +1038,7 @@ def upload_session(uid, sid, p, mtime, key, limit, agent="claude"):
                "needsInput": s["state"] != "working" and asks_user(s["turns"]),
                "totalCost": round(sum(x.get("cost") or 0 for x in s["turns"]), 2),  # whole session, not just the mirrored tail
                "parentId": children().get(sid, ""),
+               "continuedFrom": chains().get(sid, ""),   # agent switched mid-chat: the app shows that session above this one
                "background": is_background(uid, sid, p) if agent == "claude" else (agent == "codex" and s.get("source") == "exec" and sid not in app_sessions(uid)),
                "contextTokens": context_tokens(sid) if agent == "claude" else s.get("contextTokens", 0),
                "agent": agent, "model": s.get("model", ""),
@@ -1212,6 +1324,7 @@ def run_codex(uid, rid, req, sid, profile, cwd):
             elif t in ("turn.failed", "error"):
                 err = str((ev.get("error") or {}).get("message") or ev.get("message") or "Codex error")[:1500]
             if time.time() - last_push > 1.5:
+                link_switch(rid, new_sid)
                 set_doc(path, {"reply": redact("\n\n".join(parts)), "resultSessionId": new_sid, "editedAt": now()},
                         ["reply", "resultSessionId", "editedAt"])
                 last_push = time.time()
@@ -1226,6 +1339,7 @@ def run_codex(uid, rid, req, sid, profile, cwd):
         err = (proc.stderr.read()[-1500:].strip() or f"codex exit {proc.returncode}")
     status = "cancelled" if cancelled else "error" if err else "done"
     reply = redact("\n\n".join(parts))
+    link_switch(rid, new_sid)
     set_doc(path, {"reply": reply, "resultSessionId": new_sid, "status": status, "error": err or "", "finishedAt": now(), "editedAt": now()},
             ["reply", "resultSessionId", "status", "error", "finishedAt", "editedAt"])
     log("done", rid[:8], status, "codex", new_sid[:8] if new_sid else "")
@@ -1539,6 +1653,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
             elif kind == "error":
                 err = str(ev.get("error") or ev.get("message") or "agy error")[:1500]
             if time.time() - last_push > 1.5:
+                link_switch(rid, new_sid)
                 set_doc(path, {"reply": redact(reply_text()), "resultSessionId": new_sid, "editedAt": now()},
                         ["reply", "resultSessionId", "editedAt"])
                 if conv.get("id"):
@@ -1582,6 +1697,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     if final.strip() and final.strip() not in reply:
         reply = (reply + "\n\n" + final.strip()).strip()
     reply = redact(reply)
+    link_switch(rid, new_sid)
     set_doc(path, {"reply": reply, "resultSessionId": new_sid, "status": status, "error": err or "", "finishedAt": now(), "editedAt": now()},
             ["reply", "resultSessionId", "status", "error", "finishedAt", "editedAt"])
     log("done", rid[:8], status, "agy", new_sid[:8] if new_sid else "")
@@ -2291,6 +2407,16 @@ def run_request(uid, rid, req):
     if not os.path.isdir(cwd):
         set_doc(path, {"status": "error", "error": f"Folder not found: {cwd}", "editedAt": now()}, ["status", "error", "editedAt"])
         return
+    to = req.get("switchTo")
+    if sid and to in ("claude", "codex", "agy") and to != session_agent(sid) and not (to == "agy" and not CONFIG["agy"]) \
+            and not (to == "codex" and not CONFIG["codex"]):
+        # Switch agent mid-chat: a new session of that agent, same folder, opened with a hand-over brief
+        access = "-yolo" if profile.endswith("yolo") else ""
+        log("switch", rid[:8], "session", sid[:8], session_agent(sid), "→", to)
+        _switch_from[rid] = sid
+        req = {**req, "text": handoff_brief(sid, cwd, to) + (req.get("text") or ""), "sessionId": "",
+               "model": req.get("model") if to == "claude" else "", "effort": req.get("effort") if to == "claude" else ""}
+        sid, profile = "", ("claude" if to == "claude" else to) + access
     if (sid and codex_file(sid)) or (not sid and profile.startswith("codex")):
         return run_codex(uid, rid, req, sid, profile, cwd)   # the session's own agent decides, not the app's picker
     if (sid and agy_file(sid)) or (not sid and profile.startswith("agy") and CONFIG["agy"]):
@@ -2324,7 +2450,7 @@ def run_request(uid, rid, req):
         cmd += ["--model", req["model"]]  # picked in the composer ("" = the Mac's default / the session's own)
     cmd += permission_args(profile)
     if (HOME / ".local/bin/remotecc-artifact").exists():
-        cmd += ["--append-system-prompt", ARTIFACT_HINT + (SECRET_HINT if (HOME / ".local/bin/remotecc-secret").exists() else "") + NOTIFY_HINT]
+        cmd += ["--append-system-prompt", ARTIFACT_HINT + (SECRET_HINT if (HOME / ".local/bin/remotecc-secret").exists() else "") + delegate_hint() + NOTIFY_HINT]
     browser = bool(req.get("browser")) or (CONFIG.get("browser_always", True) and not fork)  # Claude opens it only if needed
     if browser:
         # Browser only for these turns, so normal terminal sessions don't carry the tool definitions.
@@ -2408,6 +2534,7 @@ def run_request(uid, rid, req):
             f = next(PROJECTS.glob(f"*/{new_sid}.jsonl"), None)
             if f:
                 _answered[new_sid] = f.stat().st_mtime
+        link_switch(rid, new_sid)
         set_doc(path, {"reply": redact("\n\n".join(parts)), "resultSessionId": new_sid, "status": status, "error": err or "",
                        "finishedAt": now(), "editedAt": now()},
                 ["reply", "resultSessionId", "status", "error", "finishedAt", "editedAt"])
@@ -2518,6 +2645,7 @@ def run_request(uid, rid, req):
                     finished["timer"].daemon = True
                     finished["timer"].start()
             if time.time() - last_push > 1.5:
+                link_switch(rid, new_sid)
                 set_doc(path, {"reply": redact("\n\n".join(parts)), "resultSessionId": new_sid, "editedAt": now()},
                         ["reply", "resultSessionId", "editedAt"])
                 last_push = time.time()
@@ -2818,7 +2946,7 @@ def poll_inbox(uid):
         for other, osid in list(_run_sid.items()):
             proc = _running.get(other)
             if sid and osid == sid and other in _lingering and proc and other not in _stopped and rid not in _running \
-                    and not fork and req.get("status") == "pending" and not req.get("kind"):
+                    and not fork and req.get("status") == "pending" and not req.get("kind") and not req.get("switchTo"):
                 lv = _live.get(sid)
                 if lv and lv["rid"] == other and lv["open"] and lv.get("bg") and not req.get("interrupt") \
                         and not (req.get("browser") and not lv["browser"]) and not (req.get("text") or "").strip().startswith("/"):
@@ -2839,8 +2967,8 @@ def poll_inbox(uid):
         if sid and not fork and sid in _busy_sessions and rid not in _running:
             # Session mid-turn: hand the message to the running claude instead of waiting for the turn to end.
             # Slash commands still run as their own turn, after it.
-            if sid not in held and not req.get("kind") and not req.get("interrupt") and not (req.get("text") or "").strip().startswith("/") \
-                    and wait_for_turn(rid, req, sid):
+            if sid not in held and not req.get("kind") and not req.get("interrupt") and not req.get("switchTo") \
+                    and not (req.get("text") or "").strip().startswith("/") and wait_for_turn(rid, req, sid):
                 continue
             held.add(sid)
         if rid in _running or (sid and not fork and sid in _busy_sessions):
@@ -2882,6 +3010,8 @@ def merge_queued(uid, rid, req, sid, docs):
     others = []
     for d in docs:
         orid, o = d["name"].rsplit("/", 1)[-1], d["_req"]
+        if o.get("switchTo") and orid != rid and o.get("status") == "pending" and o.get("sessionId") == sid:
+            break   # an agent switch is a turn of its own: what comes after it goes to the new agent
         if orid == rid or o.get("status") != "pending" or o.get("sessionId") != sid or o.get("fork") or o.get("child") or o.get("kind"):
             continue
         if (o.get("machine") or "") != (req.get("machine") or "") or (o.get("text") or "").strip().lower() in ("/stop", "/cancel"):
@@ -4211,7 +4341,7 @@ def heartbeat(uid):
             # restart.sh waiting for running turns: new ones are held until then (the app says why they wait)
             "restarting": RESTART.exists(), "runningCount": len([r for r in _running if r not in _injected_ids]), "tools": [t for t in CLI_TOOLS if (HOME / ".local/bin" / t).exists()],
             "procs": _procs_safe(),
-            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
+            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
 
 
 def self_update_loop():
