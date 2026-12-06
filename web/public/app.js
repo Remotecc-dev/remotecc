@@ -823,6 +823,7 @@ function openTerminal(id) {
   resetView();
   markSeen(id);
   S.view = { kind: "terminal", id };
+  loadEffort();
   setComposerMode("terminal");
   const base = `clo/${S.uid}`;
   S.viewUnsub.push(onSnapshot(doc(db, `${base}/terminalSessions/${id}`), (d) => { S.session = d.exists() ? d.data() : null; renderAll(); }));
@@ -846,6 +847,7 @@ function openTerminal(id) {
 function openTerminalNew(machine, cwd, label, env = null) {
   resetView();
   S.view = { kind: "terminal-new", id: null, machine, cwd, label, env };
+  loadEffort();
   if (env) { $("profile").value = env.profile || $("profile").value; $("effort").value = env.effort || ""; }
   setComposerMode("terminal");
   renderAll();
@@ -1038,12 +1040,19 @@ const AGENT_MODELS = {
 };
 const AGENT_LABEL = { claude: "Claude", codex: "Codex", agy: "agy" };
 const agentOf = (profile) => profile.startsWith("codex") ? "codex" : profile.startsWith("agy") ? "agy" : "claude";
+// Model + effort are each chat's own: a pick inside a chat is kept for that chat only (clo.s.<id>); the global keys are
+// the default a new chat starts with. (One global key made a pick in one chat change every other chat.)
+const openSid = () => S.view.kind === "terminal" ? S.view.id : null;
+function sessPicks(sid) { try { return JSON.parse(localStorage.getItem("clo.s." + sid) || "{}"); } catch { return {}; } }
+function saveSessPick(sid, k, v) { const p = sessPicks(sid); p[k] = v; localStorage.setItem("clo.s." + sid, JSON.stringify(p)); }
+function loadEffort() { const sid = openSid(), p = sid ? sessPicks(sid) : {}; $("effort").value = p.effort ?? localStorage.getItem("clo.effort") ?? ""; }
 function fillModels(agent) {
-  const m = $("tmodel");
-  if (m.dataset.agent === agent) return;
-  m.dataset.agent = agent;
+  const m = $("tmodel"), sid = openSid(), key = agent + "|" + (sid || "");
+  if (m.dataset.key === key) return;
+  m.dataset.agent = agent; m.dataset.key = key;
   m.replaceChildren(...AGENT_MODELS[agent].map(([v, t]) => Object.assign(document.createElement("option"), { value: v, textContent: t })));
-  const want = localStorage.getItem("clo.tmodel." + agent) ?? (agent === "claude" ? localStorage.getItem("clo.tmodel") : null) ?? "";
+  const mine = sid ? sessPicks(sid)["model." + agent] : undefined;
+  const want = mine ?? localStorage.getItem("clo.tmodel." + agent) ?? (agent === "claude" ? localStorage.getItem("clo.tmodel") : null) ?? "";
   m.value = AGENT_MODELS[agent].some(([v]) => v === want) ? want : AGENT_MODELS[agent][0][0];
 }
 
@@ -1863,12 +1872,18 @@ for (const [id, key, def] of [["profile", "clo.profile", "claude-yolo"], ["effor
       openTerminalNew(s.machine, s.cwd, s.machineLabel || s.machine);
       return;
     }
-    localStorage.setItem(key, $(id).value);
+    if (id === "effort" && openSid()) saveSessPick(openSid(), "effort", $(id).value);   // this chat only
+    else localStorage.setItem(key, $(id).value);
     renderStatus();
   };
 }
 fillModels(agentOf($("profile").value));
-$("tmodel").onchange = () => { localStorage.setItem("clo.tmodel." + $("tmodel").dataset.agent, $("tmodel").value); renderStatus(); };
+$("tmodel").onchange = () => {
+  const m = $("tmodel"), sid = openSid();
+  if (sid) saveSessPick(sid, "model." + m.dataset.agent, m.value);   // this chat only
+  else localStorage.setItem("clo.tmodel." + m.dataset.agent, m.value);
+  renderStatus();
+};
 
 async function send(interrupt = false) {
   const text = input.value.trim();
@@ -1982,6 +1997,9 @@ async function sendTerminal(text, images, files = [], interrupt = false) {
     S.viewUnsub.push(onSnapshot(ref, (d) => {
       Object.assign(req, d.data() || {});
       if (["done", "error", "cancelled"].includes(req.status) && req.resultSessionId && S.view.kind === "terminal-new") {
+        // the new chat keeps what it was started with, even if the defaults change later
+        saveSessPick(req.resultSessionId, "effort", req.effort ?? "");
+        if (req.model !== undefined) saveSessPick(req.resultSessionId, "model." + agentOf(req.profile || "claude"), req.model);
         setTimeout(() => { loadTerminalList(); openTerminal(req.resultSessionId); }, 1500);   // bridge rescans right after finishing
       }
       renderMessages();
