@@ -716,14 +716,16 @@ function renderSidebar() {
       list.append(row);
     }
   };
-  // Like the app (and Claude Code desktop): what needs you, what's running, pinned, then the rest.
-  section("Đã ghim", all.filter((x) => x.pinned));
-  const unpinned = all.filter((x) => !x.pinned);
+  // (anh 2026-12-07) What is in use goes on top, newest first, pinned or not: running, or used in the last 24 h.
+  // Pinned chats not in use come next; the rest after. An unpinned chat drops down only after 24 h unused.
+  const DAY = 24 * 3600_000, inUse = (x) => x.working || x.bg?.length || Date.now() - x.date < DAY;
+  section("Đang dùng (24 giờ qua)", all.filter(inUse));
+  section("Đã ghim", all.filter((x) => x.pinned && !inUse(x)));
+  const older = all.filter((x) => !x.pinned && !inUse(x));
   // Collapsed until opened (still expanded while searching, so hits aren't hidden).
-  section(`Cần bạn trả lời (${unpinned.filter((x) => x.asks).length})`, unpinned.filter((x) => x.asks), "ask",
+  section(`Cần bạn trả lời (${older.filter((x) => x.asks).length})`, older.filter((x) => x.asks), "ask",
           !S.asksOpen && !q, () => { S.asksOpen = !S.asksOpen; renderSidebar(); });
-  section("Đang chạy", unpinned.filter((x) => (x.working || x.bg?.length) && !x.asks));
-  section("Gần đây", unpinned.filter((x) => !x.asks && !x.working && !x.bg?.length));
+  section("Trước đó", older.filter((x) => !x.asks));
   procsSection(list);
   for (const k of ["artifacts", "skills", "saved", "secrets"]) $("go-" + k).classList.toggle("active", S.view.kind === k);
 }
@@ -1376,6 +1378,23 @@ document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && ["chat", "terminal"].includes(S.view.kind)) { e.preventDefault(); openFind(); }
 });
 
+// Swap in only the top-level nodes that changed. Rebuilding everything re-created every artifact <iframe> on each update
+// of a working session (its srcdoc arrives later, so the HTML never matched): the artifact reloaded, lost its scroll and
+// the page jumped. Unchanged nodes now stay in place. Returns whether anything changed.
+function patchChildren(box, tmp) {
+  const norm = (n) => n.nodeType === 1 ? n.outerHTML.replace(/ srcdoc="[^"]*"/g, "") : n.textContent;
+  const news = [...tmp.childNodes], olds = [...box.childNodes];
+  let changed = olds.length !== news.length;
+  news.forEach((n, i) => {
+    const o = olds[i];
+    if (o && o.nodeType === n.nodeType && norm(o) === norm(n)) return;
+    changed = true;
+    if (o) o.replaceWith(n); else box.append(n);
+  });
+  for (const o of olds.slice(news.length)) o.remove();
+  return changed;
+}
+
 function renderMessagesInner() {
   const box = $("messages");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -1384,10 +1403,11 @@ function renderMessagesInner() {
     // Build off-screen; an unchanged view (most polls) keeps its nodes — no flicker, no lost hover / click.
     const tmp = document.createElement("div");
     renderTerminal(tmp, false);
-    if (tmp.innerHTML === box.innerHTML) return;
     const top = box.scrollTop;
-    box.replaceChildren(...tmp.childNodes);
-    box.scrollTop = atBottom ? box.scrollHeight : top;
+    if (!patchChildren(box, tmp)) return;
+    // Reading an artifact (focus inside its frame): don't pull the chat down under it while the session works.
+    const viewing = document.activeElement?.tagName === "IFRAME" && box.contains(document.activeElement);
+    box.scrollTop = atBottom && !viewing ? box.scrollHeight : top;
     return;
   }
   box.replaceChildren();
