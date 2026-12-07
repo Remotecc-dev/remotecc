@@ -1550,8 +1550,47 @@ def agy_quota_clear(model):
             _agy_usage_write(d)
 
 
+_agy_plan = {"at": 0.0, "v": [], "busy": False}
+_AGY_GROUP = {"gemini models": "Gemini", "claude and gpt models": "Claude/GPT"}
+_AGY_WIN = {"weekly limit remaining": "Week", "five hour limit remaining": "5h"}
+
+
+def _agy_plan_fetch():
+    """`agy -p /usage` (a local command, no model call, ~3 s): the plan's windows, one tab-separated line each —
+    "Gemini Models<TAB>Weekly Limit Remaining<TAB>0%<TAB>2026-12-13T01:53:00Z". "disabled" windows are skipped."""
+    wins = []
+    try:
+        r = subprocess.run([CONFIG["agy"], "-p", "/usage"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        for line in (r.stdout or "").splitlines():
+            parts = [x.strip() for x in line.split("\t")]
+            if len(parts) < 3 or not parts[2].endswith("%"):
+                continue
+            try:
+                left = max(0, min(100, round(float(parts[2][:-1]))))
+            except ValueError:
+                continue
+            reset = parts[3] if len(parts) > 3 and not parts[3].startswith("1970") else ""
+            group = _AGY_GROUP.get(parts[0].lower(), parts[0])
+            wins.append({"label": f"{group} {_AGY_WIN.get(parts[1].lower(), parts[1])}", "left": left, "resetsAt": reset})
+        _agy_plan.update(at=time.time(), v=wins)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("agy /usage failed", e)
+        _agy_plan["at"] = time.time()
+    finally:
+        _agy_plan["busy"] = False
+
+
+def agy_plan():
+    """Plan windows from agy's own /usage, refreshed in the background every 5 min (the heartbeat never waits)."""
+    if CONFIG["agy"] and not _agy_plan["busy"] and time.time() - _agy_plan["at"] > 300:
+        _agy_plan["busy"] = True
+        threading.Thread(target=_agy_plan_fetch, daemon=True).start()
+    return _agy_plan["v"]
+
+
 def agy_usage():
-    """Heartbeat: {today, week, turnsToday, limits: [{model, until}]} — limits still in force only."""
+    """Heartbeat: {today, week, turnsToday, limits: [{model, until}], windows: [{label, left, resetsAt}]} — limits still
+    in force only; windows = agy's /usage (plan quota left per window)."""
     d = _agy_usage_read()
     days = d.get("days") or {}
     today = dt.date.today()
@@ -1568,7 +1607,8 @@ def agy_usage():
         # no reset time given: shown for 1 h after it was hit
         if (until and until > nowu) or (not until and nowu - at < dt.timedelta(hours=1)):
             limits.append({"model": model, "until": v.get("until") or ""})
-    return {"today": int(t.get("tokens") or 0), "turnsToday": int(t.get("turns") or 0), "week": week, "limits": limits}
+    return {"today": int(t.get("tokens") or 0), "turnsToday": int(t.get("turns") or 0), "week": week, "limits": limits,
+            "windows": agy_plan()}
 
 
 def run_agy(uid, rid, req, sid, profile, cwd):

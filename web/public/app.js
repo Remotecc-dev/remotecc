@@ -1084,6 +1084,17 @@ function syncProfiles() {
   if (cur === "agy") $("btw-toggle").classList.add("hidden");   // the bridge refuses btw on agy sessions (one turn per conversation)
 }
 
+// One plan window: "Week 42% ↻09:00 13/12" (Claude, Codex, and agy's own /usage).
+function winSpan(w) {
+  const x = el("span"); x.append(el("span", "muted", w.label + " "), el("b", w.left >= 50 ? "ok" : w.left >= 20 ? "mid" : "low", w.left + "%"));
+  if (w.resetsAt) {
+    const d = new Date(w.resetsAt), today = d.toDateString() === new Date().toDateString();
+    const hm = d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
+    x.append(el("span", "muted", ` ↻${hm}${today ? "" : ` ${d.getDate()}/${d.getMonth() + 1}`}`));
+  }
+  return x;
+}
+
 function renderStatus() {
   syncProfiles();
   const v = S.view, st = $("status"); st.replaceChildren();
@@ -1105,9 +1116,10 @@ function renderStatus() {
   const usage = codex ? b?.codexUsage : ag === "claude" ? b?.usage : null, wins = usage?.windows || [];
   if (ag !== "claude") st.append(el("span", "muted", AGENT_LABEL[ag]));
   if (ag !== "claude" && s?.model) st.append(el("span", "muted", s.model));
-  if (ag === "agy") {   // agy reports no plan limits: tokens counted by the bridge, and Google's limit once it's hit
+  if (ag === "agy") {   // agy: its /usage windows, tokens counted by the bridge, and Google's limit once it's hit
     const au = b?.agyUsage || {}, fmt = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n || 0);
     st.append(el("span", "muted", "Gemini"));
+    for (const w of au.windows || []) st.append(winSpan(w));   // agy's own /usage: quota left per window
     const x = el("span"); x.title = `Token agy đã dùng: hôm nay ${fmt(au.today)} (${au.turnsToday || 0} lượt) · 7 ngày ${fmt(au.week)}`;
     x.append(el("span", "muted", "hôm nay "), el("b", null, fmt(au.today))); st.append(x);
     if (Number(s?.tokensUsed || 0) > 0) st.append(Object.assign(el("span", "muted", "phiên " + fmt(Number(s.tokensUsed))), { title: "Token cả phiên" }));
@@ -1121,15 +1133,7 @@ function renderStatus() {
   } else if (!wins.length) st.append(el("span", "muted", codex ? (usage?.plan || "ChatGPT") : "Gói Claude"));   // bridge hasn't reported limits yet
   else {
     if (usage.plan) st.append(el("span", "muted", usage.plan));
-    for (const w of wins) {
-      const x = el("span"); x.append(el("span", "muted", w.label + " "), el("b", w.left >= 50 ? "ok" : w.left >= 20 ? "mid" : "low", w.left + "%"));
-      if (w.resetsAt) {
-        const d = new Date(w.resetsAt), today = d.toDateString() === new Date().toDateString();
-        const hm = d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
-        x.append(el("span", "muted", ` ↻${hm}${today ? "" : ` ${d.getDate()}/${d.getMonth() + 1}`}`));
-      }
-      st.append(x);
-    }
+    for (const w of wins) st.append(winSpan(w));
   }
   if (b?.restarting) st.append(Object.assign(el("span", "mid", "bridge đang cập nhật — tin mới chờ lượt đang chạy xong"), { style: "color:#d98a1c" }));
   renderRunPill(s);
