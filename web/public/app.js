@@ -686,7 +686,7 @@ function renderSidebar() {
   list.replaceChildren();
   const chats = [...S.convos.values()].map((c) => ({ kind: "chat", id: c.id, title: c.title, date: tsDate(c.updatedAt),
     sub: `${c.modelRaw?.includes("sonnet") ? "Sonnet" : "Opus"} · ${rel(tsDate(c.updatedAt))}`, pinned: !!c.pinned }));
-  const terms = S.terminal.map((s) => ({ kind: "terminal", id: s.id, title: s.title, date: s.editedAt, working: s.working, asks: asksYou(s),
+  const terms = S.terminal.map((s) => ({ kind: "terminal", id: s.id, title: s.title, date: s.editedAt, working: s.working, asks: asksYou(s), background: !!s.background,
     bg: s.working ? [] : (s.bgTasks || []), activity: s.activity, sub: `${s.agent === "codex" ? "Codex" : s.agent === "agy" ? "agy" : "Claude Code"} · ${s.machineLabel || s.machine} · ${rel(s.editedAt)}${s.contextTokens ? ` · ${Math.round(s.contextTokens / 1000)}k` : ""}`, pinned: S.termPins.has(s.id) }));
   const q = ($("side-search").value || "").trim().toLowerCase();
   const all = [...chats, ...terms].sort((a, b) => b.date - a.date)
@@ -718,14 +718,18 @@ function renderSidebar() {
   };
   // (anh 2026-12-07) What is in use goes on top, newest first, pinned or not: running, or used in the last 24 h.
   // Pinned chats not in use come next; the rest after. An unpinned chat drops down only after 24 h unused.
+  // Sessions scripts / cron jobs start (`claude -p` not from RemoteCC or a terminal) fold into "Chạy nền" at the end,
+  // like the app — unless pinned or searched for.
+  const bgRuns = q ? [] : all.filter((x) => x.background && !x.pinned), main = q ? all : all.filter((x) => !x.background || x.pinned);
   const DAY = 24 * 3600_000, inUse = (x) => x.working || x.bg?.length || Date.now() - x.date < DAY;
-  section("Đang dùng (24 giờ qua)", all.filter(inUse));
-  section("Đã ghim", all.filter((x) => x.pinned && !inUse(x)));
-  const older = all.filter((x) => !x.pinned && !inUse(x));
+  section("Đang dùng (24 giờ qua)", main.filter(inUse));
+  section("Đã ghim", main.filter((x) => x.pinned && !inUse(x)));
+  const older = main.filter((x) => !x.pinned && !inUse(x));
   // Collapsed until opened (still expanded while searching, so hits aren't hidden).
   section(`Cần bạn trả lời (${older.filter((x) => x.asks).length})`, older.filter((x) => x.asks), "ask",
           !S.asksOpen && !q, () => { S.asksOpen = !S.asksOpen; renderSidebar(); });
   section("Trước đó", older.filter((x) => !x.asks));
+  section(`Chạy nền (${bgRuns.length})`, bgRuns, "", !S.bgOpen, () => { S.bgOpen = !S.bgOpen; renderSidebar(); });
   procsSection(list);
   for (const k of ["artifacts", "skills", "saved", "secrets"]) $("go-" + k).classList.toggle("active", S.view.kind === k);
 }
