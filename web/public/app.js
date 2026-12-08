@@ -424,7 +424,7 @@ async function queueInbox(rid, d) {
 // last look (bridge stamps `syncedAt` on every write); nothing while the tab is hidden.
 // Background agents/commands the session's claude still runs after it answered (bridge field bgTasks).
 const bgLabel = (t) => `⏳ ${t.length} việc chạy ngầm: ${t.join(" · ")}`;
-const LIST_FIELDS = ["title", "cwd", "project", "machine", "machineLabel", "editedAt", "state", "activity", "activityAt", "contextTokens", "needsInput", "parentId", "syncedAt", "agent", "model", "bgTasks"];
+const LIST_FIELDS = ["title", "cwd", "project", "machine", "machineLabel", "editedAt", "state", "activity", "activityAt", "contextTokens", "needsInput", "parentId", "syncedAt", "agent", "model", "bgTasks", "background"];
 const listState = { full: 0, since: null };
 async function loadTerminalList(force = false) {
   if (!S.uid || !tunnel.macOnline || (document.hidden && !force)) return;
