@@ -4086,7 +4086,16 @@ _usage = {"at": 0.0}
 
 
 def claude_usage():
-    """Plan + rate-limit windows from the cache Claude Code keeps in ~/.claude.json (refreshed by `claude -p /usage`)."""
+    """Plan + rate-limit windows from the cache Claude Code keeps in ~/.claude.json (refreshed by `claude -p /usage`).
+    A login made with `claude setup-token` never refreshes that cache (its token can't read the usage API), so a helper
+    may write ~/.remotecc/claude-usage.json in the same shape ({plan, windows, fetchedAt}); used while < 30 min old."""
+    try:
+        own = json.loads((STATE / "claude-usage.json").read_text())
+        at = dt.datetime.fromisoformat(own["fetchedAt"].replace("Z", "+00:00"))
+        if own.get("windows") and dt.datetime.now(dt.timezone.utc) - at < dt.timedelta(minutes=30):
+            return {"plan": str(own.get("plan") or ""), "windows": own["windows"], "fetchedAt": own["fetchedAt"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
     try:
         c = json.loads((HOME / ".claude.json").read_text())
     except (OSError, ValueError):
