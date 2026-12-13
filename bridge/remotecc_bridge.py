@@ -707,8 +707,10 @@ def publish_image(uid, path, upload=False):
 
 def attach_images(uid, text):
     """Appends "🖼 <id> <name>" lines for image files an assistant turn mentions (written, read, or linked)."""
+    has_media = "remotecc://media/" in (text or "")
+    scan = "\n".join(l for l in (text or "").splitlines() if not (has_media and "remotecc-send" in l))
     seen, lines = set(), []
-    for m in IMAGE_PATH.finditer(text or ""):
+    for m in IMAGE_PATH.finditer(scan):
         path = m.group(1).rstrip(".,;:")
         if path in seen:
             continue
@@ -1777,7 +1779,8 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     except Exception as e:
         log("agy usage failed", e)
     status = "cancelled" if cancelled else "error" if err else "done"
-    if final.strip() and final.strip() not in reply:
+    prose = "\n".join(steps[k] for k in order if steps[k].strip() and not steps[k].lstrip().startswith("🔧"))
+    if final.strip() and not prose.strip():
         reply = _keep_last_summary((reply + "\n\n" + final.strip()).strip())
     if is_compact and status == "done":
         conv["contextTokens"] = 0
