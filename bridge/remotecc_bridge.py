@@ -344,6 +344,11 @@ ARTIFACT_HINT = ("The user reads this chat in the RemoteCC phone app or at remot
 NOTIFY_HINT = (" End every reply with one last line `⤷ <summary>`: at most ~120 characters, in the user's language — what you "
                "did and, if anything, what the user needs to do next. Their phone shows that line as the notification.")
 
+AGY_SUGGEST_HINT = (" Right after the `⤷` line, add one hidden last line `⌁ [\"opt1\", \"opt2\", \"opt3\"]`: a JSON array of "
+                    "at most 3 short next messages (<= 65 chars each, in the user's language, written as the user would type "
+                    "them — answers to your question or sensible next steps; [] if none). RemoteCC strips that line and "
+                    "shows them as quick-reply buttons.")
+
 def delegate_hint():
     """Claude turns: handing one task to another agent on this Mac (the answer comes back into this chat)."""
     tools = []
@@ -1633,6 +1638,27 @@ def _keep_last_summary(text):
     return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
+def _extract_inline_suggestions(text):
+    """Splits out hidden `⌁ ["…"]` quick-reply lines from an agy reply → (clean_text, items_or_None)."""
+    lines, found = (text or "").splitlines(), None
+    kept = []
+    for l in lines:
+        s = l.lstrip()
+        if s.startswith("⌁"):
+            m = re.search(r"\[.*\]", s)
+            if m:
+                try:
+                    arr = json.loads(m.group(0))
+                    if isinstance(arr, list):
+                        found = [redact(str(x)).strip()[:120] for x in arr if str(x).strip()][:3]
+                except ValueError:
+                    pass
+            continue
+        kept.append(l)
+    clean = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return clean, found
+
+
 def compact_agy_session(uid, rid, sid, cwd, model, conv):
     """/compact in a separate turn before the user's, so long agy sessions stop re-sending their whole history."""
     tokens = int(conv.get("contextTokens") or 0)
@@ -1662,7 +1688,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     if sid and not conv:
         return set_doc(path, {"status": "error", "error": "agy conversation not found on this Mac", "editedAt": now()}, ["status", "error", "editedAt"])
     text = prompt_for(rid, req)
-    hints = ARTIFACT_HINT + (SECRET_HINT if (HOME / ".local/bin/remotecc-secret").exists() else "") + NOTIFY_HINT
+    hints = ARTIFACT_HINT + (SECRET_HINT if (HOME / ".local/bin/remotecc-secret").exists() else "") + NOTIFY_HINT + AGY_SUGGEST_HINT
     model = agy_model(req)
     is_compact = bool(sid and text.strip().startswith("/compact"))
     compact_at = int(req.get("compactAt") or CONFIG.get("compact_at") or 0)
@@ -1670,12 +1696,16 @@ def run_agy(uid, rid, req, sid, profile, cwd):
         compact_agy_session(uid, rid, sid, cwd, model, conv)
     # agy has no system-prompt flag: the RemoteCC hints ride on the first message only (the conversation keeps them).
     first = not conv
+    need_suggest_hint = bool(conv and not conv.get("hasSuggestHint") and not is_compact)
+    prompt_body = f"[RemoteCC] {hints}\n\n---\n\n{text}" if first else (f"[RemoteCC]{AGY_SUGGEST_HINT}\n\n---\n\n{text}" if need_suggest_hint else text)
     cmd = [CONFIG["agy"], "--output-format", "stream-json", "--model", model] + agy_args(profile)
-    cmd += (["--conversation", sid] if sid else []) + ["--print=" + (f"[RemoteCC] {hints}\n\n---\n\n{text}" if first else text)]
+    cmd += (["--conversation", sid] if sid else []) + ["--print=" + prompt_body]
     log("run", rid[:8], "agy session", sid[:8] or "(new)", profile, model, cwd)
     set_doc(path, {"status": "running", "startedAt": now(), "editedAt": now()}, ["status", "startedAt", "editedAt"])
     view = _agy_user_view(text)
     conv = conv or {"id": "", "cwd": cwd, "title": view.splitlines()[0][:100] if not view.startswith(("📎", "🖼")) else "agy session", "turns": []}
+    if first or need_suggest_hint:
+        conv["hasSuggestHint"] = True
     if not is_compact:
         conv["turns"].append({"role": "user", "text": view, "ts": now().isoformat()})
     conv.update(state="working", activity="Compacting…" if is_compact else "Thinking…", model=model)
@@ -1697,8 +1727,9 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     killer = threading.Timer(CONFIG["job_timeout"], lambda: os.killpg(proc.pid, signal.SIGTERM))
     killer.start()
     steps, order, new_sid, last_push, err, final, used = {}, [], sid, 0.0, None, "", 0
-    def reply_text():
-        return _keep_last_summary("\n\n".join(steps[k] for k in order if steps[k].strip()).strip())
+    def reply_text(strip_inline=True):
+        out = _keep_last_summary("\n\n".join(steps[k] for k in order if steps[k].strip()).strip())
+        return _extract_inline_suggestions(out)[0] if strip_inline else out
     try:
         for line in proc.stdout:
             try:
@@ -1766,7 +1797,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
             pass
         if not err:
             err = (stderr[-1500:].strip() or f"agy exit {proc.returncode}")
-    reply = reply_text()
+    reply = reply_text(strip_inline=False)
     conv["tokens"] = int(conv.get("tokens") or 0) + used
     try:   # usage bookkeeping must never leave the conversation "working"
         agy_count(used)
@@ -1782,6 +1813,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     prose = "\n".join(steps[k] for k in order if steps[k].strip() and not steps[k].lstrip().startswith("🔧"))
     if final.strip() and not prose.strip():
         reply = _keep_last_summary((reply + "\n\n" + final.strip()).strip())
+    reply, inline_suggestions = _extract_inline_suggestions(reply)
     if is_compact and status == "done":
         conv["contextTokens"] = 0
         reply = reply or "*⚙︎ Context compacted*"
@@ -1807,7 +1839,17 @@ def run_agy(uid, rid, req, sid, profile, cwd):
         except Exception as e:
             log("rescan failed", e)
         if status == "done" and not is_compact and CONFIG.get("suggest", True) and not req.get("fromChild"):
-            threading.Thread(target=suggest_next, args=(uid, new_sid, req.get("text") or "", reply, "agy"), daemon=True).start()
+            if inline_suggestions is not None:
+                try:
+                    n_turns = len([t for t in conv.get("turns") or [] if t.get("text")])
+                    set_doc(f"clo/{uid}/terminalSessions/{new_sid}",
+                            {"suggestions": inline_suggestions, "suggestFor": n_turns, "syncedAt": now()},
+                            ["suggestions", "suggestFor", "syncedAt"])
+                    log("suggest", new_sid[:8], "agy-inline", len(inline_suggestions))
+                except Exception as e:
+                    log("suggest failed", e)
+            else:
+                threading.Thread(target=suggest_next, args=(uid, new_sid, req.get("text") or "", reply, "agy"), daemon=True).start()
 
 
 # ---------------------------------------------------------------- running requests
