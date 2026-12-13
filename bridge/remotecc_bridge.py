@@ -1409,11 +1409,19 @@ def agy_load(sid):
         return None
 
 
-def agy_save(d):
+def agy_save(d, keep_title=True):
     AGY_DIR.mkdir(parents=True, exist_ok=True)
+    dest = AGY_DIR / f"{d['id']}.json"
+    if keep_title and dest.exists():
+        try:
+            ct = json.loads(dest.read_text()).get("customTitle")
+            if ct:
+                d["title"] = d["customTitle"] = ct
+        except (OSError, ValueError):
+            pass
     tmp = AGY_DIR / f".{d['id']}.tmp"
     tmp.write_text(json.dumps(d))
-    os.replace(tmp, AGY_DIR / f"{d['id']}.json")
+    os.replace(tmp, dest)
 
 
 def parse_agy(path):
@@ -3133,15 +3141,27 @@ def recent_cwds():
 
 
 def rename_session(uid, rid, req):
-    """Writes Claude Code's own custom-title entry, so the terminal's --resume picker shows it too."""
+    """Renames a Claude Code, Codex or agy session so both RemoteCC and local pickers show the new title."""
     sid, title = req.get("sessionId") or "", (req.get("text") or "").strip()[:120]
-    path = next(PROJECTS.glob(f"*/{sid}.jsonl"), None) if sid else None
-    if not path or not title:
+    if not sid or not title:
         set_doc(f"clo/{uid}/terminalInbox/{rid}", {"status": "error", "error": "Session not found", "editedAt": now()},
                 ["status", "error", "editedAt"])
         return
-    with open(path, "a") as f:
-        f.write(json.dumps({"type": "custom-title", "customTitle": title, "sessionId": sid}, ensure_ascii=False) + "\n")
+    path = next(PROJECTS.glob(f"*/{sid}.jsonl"), None)
+    if path:
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "custom-title", "customTitle": title, "sessionId": sid}, ensure_ascii=False) + "\n")
+    elif (conv := agy_load(sid)) is not None:
+        conv["title"] = conv["customTitle"] = title
+        agy_save(conv, keep_title=False)
+    elif (cpath := codex_file(sid)):
+        with open(cpath, "a") as f:
+            f.write(json.dumps({"timestamp": now().isoformat(), "type": "event_msg",
+                                "payload": {"type": "thread_name_updated", "thread_name": title}}, ensure_ascii=False) + "\n")
+    else:
+        set_doc(f"clo/{uid}/terminalInbox/{rid}", {"status": "error", "error": "Session not found", "editedAt": now()},
+                ["status", "error", "editedAt"])
+        return
     set_doc(f"clo/{uid}/terminalInbox/{rid}", {"status": "done", "editedAt": now()}, ["status", "editedAt"])
     scan_sessions(uid, force=sid)
     log("renamed", sid[:8], title)
