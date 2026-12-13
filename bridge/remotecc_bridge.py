@@ -1620,6 +1620,17 @@ def agy_usage():
             "windows": agy_plan()}
 
 
+def _keep_last_summary(text):
+    """When a multi-step turn emits several `⤷ …` summary lines, drop the intermediate ones and keep only the last."""
+    lines = text.splitlines()
+    idxs = [i for i, l in enumerate(lines) if l.lstrip().startswith("⤷")]
+    if len(idxs) <= 1:
+        return text
+    drop = set(idxs[:-1])
+    out = "\n".join(l for i, l in enumerate(lines) if i not in drop)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
 def compact_agy_session(uid, rid, sid, cwd, model, conv):
     """/compact in a separate turn before the user's, so long agy sessions stop re-sending their whole history."""
     tokens = int(conv.get("contextTokens") or 0)
@@ -1685,7 +1696,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     killer.start()
     steps, order, new_sid, last_push, err, final, used = {}, [], sid, 0.0, None, "", 0
     def reply_text():
-        return "\n\n".join(steps[k] for k in order if steps[k].strip()).strip()
+        return _keep_last_summary("\n\n".join(steps[k] for k in order if steps[k].strip()).strip())
     try:
         for line in proc.stdout:
             try:
@@ -1767,7 +1778,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
         log("agy usage failed", e)
     status = "cancelled" if cancelled else "error" if err else "done"
     if final.strip() and final.strip() not in reply:
-        reply = (reply + "\n\n" + final.strip()).strip()
+        reply = _keep_last_summary((reply + "\n\n" + final.strip()).strip())
     if is_compact and status == "done":
         conv["contextTokens"] = 0
         reply = reply or "*⚙︎ Context compacted*"
