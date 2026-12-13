@@ -344,10 +344,10 @@ ARTIFACT_HINT = ("The user reads this chat in the RemoteCC phone app or at remot
 NOTIFY_HINT = (" End every reply with one last line `⤷ <summary>`: at most ~120 characters, in the user's language — what you "
                "did and, if anything, what the user needs to do next. Their phone shows that line as the notification.")
 
-AGY_SUGGEST_HINT = (" Right after the `⤷` line, add one hidden last line `⌁ [\"opt1\", \"opt2\", \"opt3\"]`: a JSON array of "
-                    "at most 3 short next messages (<= 65 chars each, in the user's language, written as the user would type "
-                    "them). Every option MUST directly answer a question/choice in THIS reply or be the immediate next step "
-                    "for THIS exact topic — never invent unrelated side tasks. Return `[]` if nothing needs follow-up. "
+AGY_SUGGEST_HINT = (" Right after the `⤷` line, ALWAYS add one hidden last line `⌁ [\"opt1\", \"opt2\", \"opt3\"]`: a JSON array of "
+                    "2 to 3 short next messages (<= 65 chars each, in the user's language, written as the user would type "
+                    "them). Use the full conversation context to suggest the most likely next steps or direct answers to any "
+                    "question you raised — concrete and relevant to what we're working on (no generic \"thanks\"). "
                     "RemoteCC strips that line and shows them as quick-reply buttons.")
 
 def delegate_hint():
