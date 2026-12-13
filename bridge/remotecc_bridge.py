@@ -1370,7 +1370,8 @@ def run_codex(uid, rid, req, sid, profile, cwd):
 # The model is picked per message (family + effort → id), so one conversation can switch between Neon, Carbon and Flash.
 AGY_FAMILIES = {"neon": ("gemini-4-neon", ["low", "medium", "high", "xhigh"]),
                 "carbon": ("gemini-4-carbon", ["low", "medium", "high"]),
-                "flash": ("gemini-3.8-flash", ["low", "medium", "high"])}
+                "hydrogen": ("gemini-4-hydrogen", ["low", "medium", "high", "xhigh"]),
+                "flash": ("gemini-4-carbon", ["low", "medium", "high"])}
 AGY_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -1619,6 +1620,24 @@ def agy_usage():
             "windows": agy_plan()}
 
 
+def compact_agy_session(uid, rid, sid, cwd, model, conv):
+    """/compact in a separate turn before the user's, so long agy sessions stop re-sending their whole history."""
+    tokens = int(conv.get("contextTokens") or 0)
+    path = f"clo/{uid}/terminalInbox/{rid}"
+    set_doc(path, {"reply": f"🗜 Long session ({tokens // 1000}k tokens) — compacting before running…", "editedAt": now()}, ["reply", "editedAt"])
+    log("compact", sid[:8], "agy", tokens)
+    cmd = [CONFIG["agy"], "--conversation", sid, "--output-format", "json", "--model", model, "--print=/compact"]
+    try:
+        r = subprocess.run(cmd, cwd=cwd, env=profile_env("agy"), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+        if r.returncode == 0:
+            conv["contextTokens"] = 0
+            conv["turns"].append({"role": "assistant", "text": "*⚙︎ Context compacted*", "ts": now().isoformat()})
+            agy_save(conv)
+            log("compacted", sid[:8], "agy", tokens, "→ 0")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("agy compact failed", sid[:8], e)
+
+
 def run_agy(uid, rid, req, sid, profile, cwd):
     path = f"clo/{uid}/terminalInbox/{rid}"
     if not CONFIG["agy"]:
@@ -1632,6 +1651,10 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     text = prompt_for(rid, req)
     hints = ARTIFACT_HINT + (SECRET_HINT if (HOME / ".local/bin/remotecc-secret").exists() else "") + NOTIFY_HINT
     model = agy_model(req)
+    is_compact = bool(sid and text.strip().startswith("/compact"))
+    compact_at = int(req.get("compactAt") or CONFIG.get("compact_at") or 0)
+    if sid and not is_compact and compact_at and int(conv.get("contextTokens") or 0) > compact_at:
+        compact_agy_session(uid, rid, sid, cwd, model, conv)
     # agy has no system-prompt flag: the RemoteCC hints ride on the first message only (the conversation keeps them).
     first = not conv
     cmd = [CONFIG["agy"], "--output-format", "stream-json", "--model", model] + agy_args(profile)
@@ -1640,8 +1663,9 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     set_doc(path, {"status": "running", "startedAt": now(), "editedAt": now()}, ["status", "startedAt", "editedAt"])
     view = _agy_user_view(text)
     conv = conv or {"id": "", "cwd": cwd, "title": view.splitlines()[0][:100] if not view.startswith(("📎", "🖼")) else "agy session", "turns": []}
-    conv["turns"].append({"role": "user", "text": view, "ts": now().isoformat()})
-    conv.update(state="working", activity="Thinking…", model=model)
+    if not is_compact:
+        conv["turns"].append({"role": "user", "text": view, "ts": now().isoformat()})
+    conv.update(state="working", activity="Compacting…" if is_compact else "Thinking…", model=model)
     if conv.get("id"):
         agy_save(conv)
     try:
@@ -1744,6 +1768,9 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     status = "cancelled" if cancelled else "error" if err else "done"
     if final.strip() and final.strip() not in reply:
         reply = (reply + "\n\n" + final.strip()).strip()
+    if is_compact and status == "done":
+        conv["contextTokens"] = 0
+        reply = reply or "*⚙︎ Context compacted*"
     reply = redact(reply)
     link_switch(rid, new_sid)
     set_doc(path, {"reply": reply, "resultSessionId": new_sid, "status": status, "error": err or "", "finishedAt": now(), "editedAt": now()},
@@ -1765,6 +1792,8 @@ def run_agy(uid, rid, req, sid, profile, cwd):
             scan_sessions(uid, force=new_sid)
         except Exception as e:
             log("rescan failed", e)
+        if status == "done" and not is_compact and CONFIG.get("suggest", True) and not req.get("fromChild"):
+            threading.Thread(target=suggest_next, args=(uid, new_sid, req.get("text") or "", reply, "agy"), daemon=True).start()
 
 
 # ---------------------------------------------------------------- running requests
@@ -2785,41 +2814,51 @@ def report_to_parent(uid, child_sid, parent_sid, req, reply):
     log("child report", child_sid[:8], "→", parent_sid[:8])
 
 
-SUGGEST_PROMPT = """You suggest next steps for a user who is driving Claude Code from their phone.
-Below are their last message and Claude Code's last reply. Suggest at most 3 SHORT messages (<= 70 characters) the user is
-most likely to send next: an answer to a question/choice Claude just raised, or the next sensible step (check, commit, deploy, fix the rest).
+SUGGEST_PROMPT = """You suggest next steps for a user who is driving a coding agent from their phone.
+Below are their last message and the assistant's last reply. Suggest at most 3 SHORT messages (<= 70 characters) the user is
+most likely to send next: an answer to a question/choice just raised, or the next sensible step (check, commit, deploy, fix the rest).
 Write as the user would type it, in the same language as the user. No generic suggestions like "thanks". If nothing is worth suggesting, return [].
 Print only a JSON array of strings.
 
 TIN NGƯỜI DÙNG:
 {ask}
 
-TRẢ LỜI CỦA CLAUDE CODE:
+TRẢ LỜI CỦA TRỢ LÝ:
 {reply}"""
 
 
-def suggest_next(uid, sid, ask, reply):
+def suggest_next(uid, sid, ask, reply, agent="claude"):
     """2–3 likely next messages after a finished app turn → chips above the composer (shown while turnCount matches)."""
     try:
         reply = "\n".join(l for l in reply.splitlines() if not l.startswith(("🔧", "🖼")))
         prompt = SUGGEST_PROMPT.format(ask=ask[-1500:], reply=reply[-3500:])
-        # Bare context (no MCP servers, skills, CLAUDE.md/settings, default system prompt): ~2k tokens instead of the
-        # user's full Claude Code context (~250k cached) — about 1/6 of the cost on their plan, same suggestions.
-        r = subprocess.run([CONFIG["claude"], "-p", "--output-format", "json", "--no-session-persistence", "--tools", "",
-                            "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "",
-                            "--system-prompt", "You suggest the user's next chat messages. Reply with only a JSON array of strings.",
-                            "--model", CONFIG.get("suggest_model") or CONFIG.get("subagent_model") or "sonnet"],
-                           cwd=str(HOME), env=profile_env("claude"), input=prompt, capture_output=True, text=True, timeout=120)
-        text = json.loads(r.stdout).get("result") or ""
+        if agent == "agy":
+            r = subprocess.run([CONFIG["agy"], "--print=" + prompt, "--output-format", "json", "--disable-slash-commands",
+                                "--model", CONFIG.get("agy_suggest_model") or "gemini-4-carbon-low"],
+                               cwd=str(HOME), env=profile_env("agy"), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=120)
+            raw = next((l for l in reversed((r.stdout or "").splitlines()) if l.strip().startswith("{")), "{}")
+            text = json.loads(raw).get("response") or ""
+            p = agy_file(sid)
+            s = parse_agy(p) if p else None
+        else:
+            # Bare context (no MCP servers, skills, CLAUDE.md/settings, default system prompt): ~2k tokens instead of the
+            # user's full Claude Code context (~250k cached) — about 1/6 of the cost on their plan, same suggestions.
+            r = subprocess.run([CONFIG["claude"], "-p", "--output-format", "json", "--no-session-persistence", "--tools", "",
+                                "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "",
+                                "--system-prompt", "You suggest the user's next chat messages. Reply with only a JSON array of strings.",
+                                "--model", CONFIG.get("suggest_model") or CONFIG.get("subagent_model") or "sonnet"],
+                               cwd=str(HOME), env=profile_env("claude"), input=prompt, capture_output=True, text=True, timeout=120)
+            text = json.loads(r.stdout).get("result") or ""
+            path = next(PROJECTS.glob(f"*/{sid}.jsonl"), None)
+            s = parse_session(path) if path else None
         m = re.search(r"\[.*\]", text, re.S)
         items = [redact(str(x)).strip()[:120] for x in (json.loads(m.group(0)) if m else []) if str(x).strip()][:3]
-        path = next(PROJECTS.glob(f"*/{sid}.jsonl"), None)
-        s = parse_session(path) if path else None
         if not s:
             return
         set_doc(f"clo/{uid}/terminalSessions/{sid}", {"suggestions": items, "suggestFor": len(s["turns"]), "syncedAt": now()},
                 ["suggestions", "suggestFor", "syncedAt"])
-        log("suggest", sid[:8], len(items))
+        log("suggest", sid[:8], agent, len(items))
     except Exception as e:
         log("suggest failed", e)
 
