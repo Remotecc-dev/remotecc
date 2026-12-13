@@ -1456,9 +1456,7 @@ def scan_agy(uid, force=None, limit=None):
     running = set(_run_sid.values())
     for p in picked:
         sid, mtime = p.stem, p.stat().st_mtime
-        if sid in running and sid != force:
-            continue
-        key = (mtime, False, time.time() - mtime < 90, answered(sid, mtime))
+        key = (mtime, False, time.time() - mtime < 90, answered(sid, mtime), sid in running)
         if _uploaded.get(sid) == key and sid != force:
             continue
         try:
@@ -1757,7 +1755,11 @@ def run_agy(uid, rid, req, sid, profile, cwd):
                 elif typ == "tool":
                     info = su.get("tool_info") or {"name": su.get("tool_name")}
                     steps[k] = _agy_tool_line(info) + (" ✗" if su.get("state") == "ERROR" else "")
-                    conv["activity"] = steps[k][2:].strip()[:120]
+                    act = steps[k][2:].strip()[:120]
+                    if act != conv.get("activity"):
+                        conv["activity"] = act
+                        if conv.get("id"):
+                            agy_save(conv)
                 u = su.get("usage") or {}
                 if u.get("input_tokens"):
                     conv["contextTokens"] = int(u.get("input_tokens") or 0) + int(u.get("cache_read_tokens") or 0)
