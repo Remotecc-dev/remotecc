@@ -346,8 +346,9 @@ NOTIFY_HINT = (" End every reply with one last line `⤷ <summary>`: at most ~12
 
 AGY_SUGGEST_HINT = (" Right after the `⤷` line, add one hidden last line `⌁ [\"opt1\", \"opt2\", \"opt3\"]`: a JSON array of "
                     "at most 3 short next messages (<= 65 chars each, in the user's language, written as the user would type "
-                    "them — answers to your question or sensible next steps; [] if none). RemoteCC strips that line and "
-                    "shows them as quick-reply buttons.")
+                    "them). Every option MUST directly answer a question/choice in THIS reply or be the immediate next step "
+                    "for THIS exact topic — never invent unrelated side tasks. Return `[]` if nothing needs follow-up. "
+                    "RemoteCC strips that line and shows them as quick-reply buttons.")
 
 def delegate_hint():
     """Claude turns: handing one task to another agent on this Mac (the answer comes back into this chat)."""
