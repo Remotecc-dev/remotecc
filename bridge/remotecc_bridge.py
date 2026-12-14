@@ -339,7 +339,16 @@ ARTIFACT_HINT = ("The user reads this chat in the RemoteCC phone app or at remot
                  "To hand the user a file — photo, video, audio, PDF, zip… (up to 500 MB) — run `remotecc-send FILE` and put the "
                  "printed remotecc://media/… link on its own line: the app and web show it right in the chat (image inline, video "
                  "and audio play, other files open/save). Use this instead of Telegram or e-mail when the user asks to send them "
-                 "something.")
+                 "something. "
+                 "To build a native iOS/iPadOS Home Screen widget (scoreboard, notes, live metrics, checklist, status card), write a "
+                 "JSON spec file and run `remotecc-widget SPEC.json --title \"…\" [--id ID]`; put the printed `remotecc://widget/<id>` "
+                 "link on its own line. Rerun with the same `--id` (or from a cron/script) to update it live. Schema: "
+                 "`{id, title, subtitle, accent: \"#HEX\", background: \"dark|light|#HEX\", state: {key: val}, body|small|medium|large: node}`. "
+                 "Node types: `vstack`/`hstack`/`grid` (`children`, `spacing`, `align`), `text` (`text` with `{{key}}` state interpolation, "
+                 "`size`: caption|footnote|body|headline|title|large|hero, `weight`, `color`, `mono`, `lines`), `icon` (`name` SF Symbol, `color`), "
+                 "`badge` (`text`, `color`), `metric` (`label`, `value`, `delta`, `deltaColor`), `progress` (`value`, `total`, `label`, `color`), "
+                 "`sparkline` (`values`: [num], `color`), `list` (`items`: [{title, subtitle, badge, icon, checkKey}]), `divider`, `spacer`, "
+                 "and interactive `button` (`label`, `icon`, `style`: tinted|filled|compact, `color`, `action`: `{type: \"increment|toggle|set|reset\", key, by, min, max, value, keys}`).")
 
 NOTIFY_HINT = (" End every reply with one last line `⤷ <summary>`: at most ~120 characters, in the user's language — what you "
                "did and, if anything, what the user needs to do next. Their phone shows that line as the notification.")
@@ -4060,7 +4069,7 @@ def dream_session(uid, rid, req):
 
 
 BRIDGE_DIR = pathlib.Path(__file__).resolve().parent
-CLI_TOOLS = ("remotecc-artifact", "remotecc-secret", "remotecc-resume")
+CLI_TOOLS = ("remotecc-artifact", "remotecc-widget", "remotecc-secret", "remotecc-resume")
 
 
 def _version():
@@ -4074,6 +4083,7 @@ def link_tools():
     bindir.mkdir(parents=True, exist_ok=True)
     env = f'REMOTECC_DIR="{tunnel_mod.DIR}" REMOTECC_STORE="{CONFIG["store"]}"'
     tools = {"remotecc-artifact": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" artifact "$@"',
+             "remotecc-widget": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" widget "$@"',
              "remotecc-send": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" send "$@"',
              "remotecc-secret": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" secret "$@"',
              "remotecc-resume": f'exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc-resume"}" "$@"',
@@ -4508,7 +4518,7 @@ def heartbeat(uid):
             # restart.sh waiting for running turns: new ones are held until then (the app says why they wait)
             "restarting": RESTART.exists(), "runningCount": len([r for r in _running if r not in _injected_ids]), "tools": [t for t in CLI_TOOLS if (HOME / ".local/bin" / t).exists()],
             "procs": _procs_safe(),
-            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
+            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch", "widgets"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
 
 
 def self_update_loop():
@@ -4612,6 +4622,11 @@ def op_upload(req, dev):
 def op_artifact(req, dev):
     html = remotecc_tools.artifact_html(str(req.get("aid") or ""))
     return (200, {"html": html}) if html is not None else (404, {"error": "This artifact isn't on this Mac"})
+
+
+def op_widget(req, dev):
+    spec = remotecc_tools.widget_get(str(req.get("wid") or ""))
+    return (200, {"spec": spec}) if spec is not None else (404, {"error": "This widget isn't on this Mac"})
 
 
 def op_media(req, dev):
@@ -5034,7 +5049,7 @@ def op_bundle_get(req, dev):
     return 200, {"file": f.name, "html": base64.b64encode(html).decode(), "manifest": base64.b64encode(manifest).decode(), "sig": sig}
 
 
-TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "media": op_media, "secret.set": op_secret_set,
+TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_widget, "media": op_media, "secret.set": op_secret_set,
               "secret.delete": op_secret_delete, "secret.reveal": op_secret_reveal, "secret.fetch": op_secret_fetch,
               "memory.projects": op_memory_projects, "memory.files": op_memory_files, "memory.write": op_memory_write,
               "memory.delete": op_memory_delete, "memory.dreams": op_memory_dreams, "memory.undo": op_memory_undo,

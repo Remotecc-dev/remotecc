@@ -1,6 +1,7 @@
 """RemoteCC tools on this Mac (no cloud): artifacts and the secrets vault. Used by the bridge (tunnel ops) and as commands:
 
   remotecc-artifact FILE.html --title "…" [--id ID]   → prints remotecc://artifact/<id> (the app shows a live preview)
+  remotecc-widget SPEC.json [--title "…"] [--id ID]   → prints remotecc://widget/<id> (native Home Screen widget)
   remotecc-send FILE [--title "…"]                     → prints remotecc://media/<id> (photo/video/audio/file right in the chat)
   remotecc-secret list | get NAME | env NAME… | run NAME… -- cmd | ask NAME --label "…" | wait NAME
   remotecc-secret import NAME [--label "…"] < value      (alias: set; value from stdin, never printed)
@@ -29,6 +30,8 @@ import localstore  # noqa: E402
 DIR = pathlib.Path(os.environ.get("REMOTECC_DIR") or pathlib.Path.home() / ".remotecc")
 STORE = os.environ.get("REMOTECC_STORE") or str(DIR / "store.db")
 ARTIFACTS = DIR / "artifacts"
+WIDGETS = DIR / "widgets"
+WIDGET_ID = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
 MEDIA = DIR / "media"
 MEDIA_MAX = 500 * 1024 * 1024
 MEDIA_CHUNK = 1024 * 1024
@@ -73,6 +76,81 @@ def artifact_html(aid):
         return None
     f = ARTIFACTS / f"{aid}.html"
     return f.read_text(errors="replace") if f.exists() else None
+
+
+# ---------------------------------------------------------------- widgets (native Home Screen widgets)
+def widget_save(path, title="", wid=None):
+    raw = pathlib.Path(path).read_bytes()
+    if len(raw) > 256 * 1024:
+        raise SystemExit("Widget spec too large (max 256 KB)")
+    try:
+        spec = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise SystemExit(f"Invalid widget JSON: {e}")
+    if not isinstance(spec, dict):
+        raise SystemExit("Widget spec must be a JSON object")
+    wid = wid or str(spec.get("id") or "").strip()
+    wid = wid if wid and WIDGET_ID.match(wid) else b64u(_rand.token_bytes(12))
+    wtitle = (title or str(spec.get("title") or "").strip() or pathlib.Path(path).stem)[:120]
+    ts = now()
+    spec["id"] = wid
+    spec["title"] = wtitle
+    spec["updatedAt"] = ts
+    encoded = json.dumps(spec, ensure_ascii=False)
+    WIDGETS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dest = WIDGETS / f"{wid}.json"
+    tmp = WIDGETS / f".{wid}.tmp"
+    tmp.write_text(encoded, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest)
+    _store().patch(f"clo/local/widgets/{wid}", {k: _enc(v) for k, v in {
+        "title": wtitle,
+        "subtitle": str(spec.get("subtitle") or "")[:160],
+        "accent": str(spec.get("accent") or "")[:32],
+        "spec": encoded,
+        "source": MACHINE,
+        "updatedAt": ts,
+    }.items()})
+    return wid
+
+
+def widget_get(wid):
+    if not WIDGET_ID.match(wid or ""):
+        return None
+    f = WIDGETS / f"{wid}.json"
+    if not f.exists():
+        return None
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def widget_list():
+    if not WIDGETS.exists():
+        return []
+    out = []
+    for f in sorted(WIDGETS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            out.append({"id": d.get("id") or f.stem, "title": d.get("title") or f.stem, "updatedAt": d.get("updatedAt") or ""})
+        except Exception:
+            continue
+    return out
+
+
+def widget_delete(wid):
+    if not WIDGET_ID.match(wid or ""):
+        return False
+    f = WIDGETS / f"{wid}.json"
+    existed = f.exists()
+    if existed:
+        f.unlink(missing_ok=True)
+    try:
+        _store().delete(f"clo/local/widgets/{wid}")
+    except Exception:
+        pass
+    return existed
 
 
 # ---------------------------------------------------------------- media (files sent into the chat)
@@ -211,6 +289,25 @@ def main(argv):
         if len(files) != 1 or not pathlib.Path(files[0]).is_file():
             raise SystemExit('Usage: remotecc-artifact FILE.html --title "…" [--id ID]')
         print(f"remotecc://artifact/{artifact_save(files[0], title, aid)}")
+    elif cmd == "widget":
+        if args and args[0] == "list":
+            for w in widget_list():
+                print(f"{w['id']}  — {w['title']}  ({w['updatedAt']})")
+            return
+        if args and args[0] == "delete":
+            if len(args) < 2:
+                raise SystemExit("Usage: remotecc-widget delete ID")
+            print("deleted" if widget_delete(args[1]) else "not found")
+            return
+        title, wid, files = "", None, []
+        it = iter(args)
+        for a in it:
+            if a == "--title": title = next(it, "")
+            elif a == "--id": wid = next(it, None)
+            else: files.append(a)
+        if len(files) != 1 or not pathlib.Path(files[0]).is_file():
+            raise SystemExit('Usage: remotecc-widget SPEC.json [--title "…"] [--id ID] | list | delete ID')
+        print(f"remotecc://widget/{widget_save(files[0], title, wid)}")
     elif cmd == "send":
         title, files = "", []
         it = iter(args)
