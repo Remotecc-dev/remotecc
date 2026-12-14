@@ -1738,6 +1738,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
             if not isinstance(ev, dict):
                 continue
             kind = ev.get("event")
+            push_now = False
             if kind == "init" and ev.get("conversation_id") and not new_sid:
                 new_sid = ev["conversation_id"]
                 _run_sid[rid] = new_sid
@@ -1755,11 +1756,10 @@ def run_agy(uid, rid, req, sid, profile, cwd):
                 elif typ == "tool":
                     info = su.get("tool_info") or {"name": su.get("tool_name")}
                     steps[k] = _agy_tool_line(info) + (" ✗" if su.get("state") == "ERROR" else "")
-                    act = steps[k][2:].strip()[:120]
+                    act = steps[k][:120]
                     if act != conv.get("activity"):
                         conv["activity"] = act
-                        if conv.get("id"):
-                            agy_save(conv)
+                        push_now = True
                 u = su.get("usage") or {}
                 if u.get("input_tokens"):
                     conv["contextTokens"] = int(u.get("input_tokens") or 0) + int(u.get("cache_read_tokens") or 0)
@@ -1771,7 +1771,7 @@ def run_agy(uid, rid, req, sid, profile, cwd):
                     err = str(r.get("error") or r.get("status"))[:1500]
             elif kind == "error":
                 err = str(ev.get("error") or ev.get("message") or "agy error")[:1500]
-            if time.time() - last_push > 1.5:
+            if push_now or time.time() - last_push > 1.5:
                 link_switch(rid, new_sid)
                 set_doc(path, {"reply": redact(reply_text()), "resultSessionId": new_sid, "editedAt": now()},
                         ["reply", "resultSessionId", "editedAt"])
