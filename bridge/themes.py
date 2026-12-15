@@ -237,3 +237,19 @@ def claude_runner(claude: str, env: dict, cwd: str, model: str):
             raise ValueError(str(out.get("result") or "claude failed")[:300])
         return out.get("result") or ""
     return run
+
+
+def agy_runner(agy: str, env: dict, cwd: str, model: str = "gemini-4-neon-medium"):
+    """Runner for make() using `agy` (Gemini) — returns only the raw JSON theme object."""
+    def run(prompt: str) -> str:
+        full = "You are a UI theme designer. Reply with ONLY the raw JSON object asked for (no markdown, no explanation, do not call any tools).\n\n" + prompt
+        r = subprocess.run([agy, "--output-format", "json", "--model", model, "-p", full],
+                           cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
+        try:
+            out = json.loads(r.stdout)
+        except ValueError:
+            raise ValueError((r.stderr or r.stdout or "agy failed").strip()[-300:])
+        if str(out.get("status") or "SUCCESS").upper() not in ("SUCCESS", "OK"):
+            raise ValueError(str(out.get("error") or out.get("status") or "agy failed")[:300])
+        return out.get("response") or ""
+    return run

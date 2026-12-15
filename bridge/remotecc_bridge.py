@@ -4960,10 +4960,14 @@ def op_theme_list(req, dev):
 
 
 def op_theme_make(req, dev):
-    """The user describes a theme (or a change to `base`) → Claude Code on this Mac writes it → checked, saved, returned."""
+    """The user describes a theme (or a change to `base`) → agent on this Mac writes it → checked, saved, returned."""
     try:
-        run = themes.claude_runner(CONFIG["claude"], profile_env("claude"), str(HOME),
-                                   CONFIG.get("theme_model") or CONFIG.get("subagent_model") or "sonnet")
+        if CONFIG.get("agy"):
+            run = themes.agy_runner(CONFIG["agy"], profile_env("agy"), str(HOME),
+                                    CONFIG.get("agy_theme_model") or CONFIG.get("agy_model") or "gemini-4-neon-medium")
+        else:
+            run = themes.claude_runner(CONFIG["claude"], profile_env("claude"), str(HOME),
+                                       CONFIG.get("theme_model") or CONFIG.get("subagent_model") or "sonnet")
         base = req.get("base") if isinstance(req.get("base"), dict) else None
         t = themes.make(str(req.get("prompt") or ""), base, run)
         t = themes.save(STATE, t, str((base or {}).get("id") or "") if req.get("replace") else "")
