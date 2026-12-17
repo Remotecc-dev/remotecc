@@ -1712,6 +1712,8 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     set_doc(path, {"status": "running", "startedAt": now(), "editedAt": now()}, ["status", "startedAt", "editedAt"])
     view = _agy_user_view(text)
     conv = conv or {"id": "", "cwd": cwd, "title": view.splitlines()[0][:100] if not view.startswith(("📎", "🖼")) else "agy session", "turns": []}
+    if not os.path.isdir(conv.get("cwd") or ""):
+        conv["cwd"] = cwd
     if first or need_suggest_hint:
         conv["hasSuggestHint"] = True
     if not is_compact:
@@ -2550,8 +2552,16 @@ def run_request(uid, rid, req):
         os.makedirs(cwd, exist_ok=True)   # "Start a new project" in the app: a new folder under the home folder
         log("new project folder", cwd)
     if not os.path.isdir(cwd):
-        set_doc(path, {"status": "error", "error": f"Folder not found: {cwd}", "editedAt": now()}, ["status", "error", "editedAt"])
-        return
+        if sid:
+            p = pathlib.Path(cwd)
+            while not p.is_dir() and p != p.parent:
+                p = p.parent
+            fallback = str(p if p.is_dir() else HOME)
+            log("missing session cwd", sid[:8], cwd, "→", fallback)
+            cwd = fallback
+        else:
+            set_doc(path, {"status": "error", "error": f"Folder not found: {cwd}", "editedAt": now()}, ["status", "error", "editedAt"])
+            return
     to = req.get("switchTo")
     if sid and to in ("claude", "codex", "agy") and to != session_agent(sid) and not (to == "agy" and not CONFIG["agy"]) \
             and not (to == "codex" and not CONFIG["codex"]):
