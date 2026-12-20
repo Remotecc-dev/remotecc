@@ -5000,6 +5000,16 @@ def op_theme_delete(req, dev):
     return 200, {"themes": themes.load(STATE)}
 
 
+def op_theme_image(req, dev):
+    p = themes.image_path(STATE, str(req.get("id") or ""))
+    if not p:
+        return 404, {"error": "Theme image not found on this Mac"}
+    raw = p.read_bytes()
+    if len(raw) > 4 * 1024 * 1024:
+        return 413, {"error": "Theme image too large"}
+    return 200, {"data": base64.b64encode(raw).decode(), "ext": p.suffix.lstrip(".") or "jpg"}
+
+
 # ---------------------------------------------------------------- the iOS app, upgraded through this bridge
 # The app asks for appconfig.json when it connects (feature switches, text overrides, notices) and for small web screens
 # (webapp-<name>.html) it shows in WebKit. Both ship inside the signed release, so changing the app's behaviour is a
@@ -5069,7 +5079,7 @@ TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_wid
               "memory.delete": op_memory_delete, "memory.dreams": op_memory_dreams, "memory.undo": op_memory_undo,
               "gh.status": op_gh_status, "gh.repos": op_gh_repos, "gh.clone": op_gh_clone, "gh.login": op_gh_login,
               "theme.list": op_theme_list, "theme.make": op_theme_make, "theme.save": op_theme_save,
-              "theme.delete": op_theme_delete, "app.config": op_app_config, "bundle.get": op_bundle_get}
+              "theme.delete": op_theme_delete, "theme.image": op_theme_image, "app.config": op_app_config, "bundle.get": op_bundle_get}
 
 
 def main():

@@ -16,8 +16,9 @@ from pathlib import Path
 
 KEYS = ("bg", "surface", "bubble", "border", "text", "muted", "accent", "code")
 FONTS = ("sans", "serif", "rounded", "mono")
-PARTICLES = ("none", "snow", "petals", "leaves", "stars", "bubbles", "embers", "confetti", "glyphs")
+PARTICLES = ("none", "snow", "petals", "leaves", "stars", "bubbles", "embers", "confetti", "glyphs", "dragon")
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+IMG_ID = re.compile(r"^[A-Za-z0-9_-]{4,48}$")
 MAX_THEMES = 40
 ART_MAX = 24576   # bytes of a full-screen background SVG
 _lock = threading.Lock()
@@ -154,6 +155,9 @@ def clean(t: dict) -> dict:
     if _svg(art.get("svg"), ART_MAX):   # one full-screen picture (web): a flag, a scene
         b["art"] = {"svg": _svg(art.get("svg"), ART_MAX), "fit": art.get("fit") if art.get("fit") in ("cover", "contain") else "cover",
                     "opacity": round(_num(art.get("opacity"), 0.1, 1, 0.35), 2)}
+    img = bg.get("image") if isinstance(bg.get("image"), dict) else {}
+    if isinstance(img.get("id"), str) and IMG_ID.match(img["id"]):
+        b["image"] = {"id": img["id"], "opacity": round(_num(img.get("opacity"), 0.1, 0.85, 0.45), 2)}
     out["background"] = b
     p = t.get("particles") if isinstance(t.get("particles"), dict) else {}
     kind = p.get("kind") if p.get("kind") in PARTICLES else "none"
@@ -220,6 +224,17 @@ def delete(state: Path, tid: str) -> bool:
             return False
         _write(state, keep)
     return True
+
+
+def image_path(state: Path, img_id: str) -> Path | None:
+    if not isinstance(img_id, str) or not IMG_ID.match(img_id):
+        return None
+    d = state / "theme-media"
+    for ext in ("jpg", "jpeg", "png", "webp"):
+        p = d / f"{img_id}.{ext}"
+        if p.is_file():
+            return p
+    return None
 
 
 def claude_runner(claude: str, env: dict, cwd: str, model: str):
