@@ -72,6 +72,101 @@ function particles(spec) {
 addEventListener("resize", size);
 document.addEventListener("visibilitychange", () => { if (cv) { cancelAnimationFrame(raf); raf = 0; if (!document.hidden) frame(); } });
 
+// ---- media background layer (video / Three.js scene / raster image) --------------------------------------------
+let mediaEl = null, mediaKey = "";
+const mediaCache = new Map();
+
+function clearMedia() {
+  if (mediaEl) { mediaEl.remove(); mediaEl = null; }
+  mediaKey = "";
+}
+function mountMediaEl(el, opacity) {
+  clearMedia();
+  el.id = "theme-media";
+  el.setAttribute("aria-hidden", "true");
+  Object.assign(el.style, {
+    position: "fixed", inset: "0", width: "100vw", height: "100vh",
+    border: "0", pointerEvents: "none", zIndex: "9998",
+    opacity: String(opacity),
+    mixBlendMode: dark() ? "screen" : "multiply",
+    objectFit: "cover",
+  });
+  document.body.append(el);
+  mediaEl = el;
+}
+async function fetchVideoUrl(id) {
+  const k = "vid:" + id;
+  if (mediaCache.has(k)) return mediaCache.get(k);
+  const parts = [];
+  let offset = 0, total = Infinity, ext = "mp4";
+  while (offset < total) {
+    const r = await tunnel.op("theme.video", { vid: id, offset, length: 384 * 1024 });
+    if (!r?.data) return null;
+    const bin = atob(r.data), arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    parts.push(arr);
+    if (r.size) total = r.size;
+    if (r.ext) ext = r.ext;
+    offset += arr.length;
+    if (!arr.length || total === Infinity) break;
+  }
+  const url = URL.createObjectURL(new Blob(parts, { type: ext === "mov" ? "video/quicktime" : "video/mp4" }));
+  mediaCache.set(k, url);
+  return url;
+}
+async function fetchSceneHtml(id) {
+  const k = "scene:" + id;
+  if (mediaCache.has(k)) return mediaCache.get(k);
+  const r = await tunnel.op("theme.scene", { scene: id });
+  if (!r?.html) return null;
+  mediaCache.set(k, r.html);
+  return r.html;
+}
+async function fetchImageUrl(id) {
+  const k = "img:" + id;
+  if (mediaCache.has(k)) return mediaCache.get(k);
+  const r = await tunnel.op("theme.image", { img: id });
+  if (!r?.data) return null;
+  const mime = r.ext === "png" ? "image/png" : r.ext === "webp" ? "image/webp" : "image/jpeg";
+  const url = `data:${mime};base64,${r.data}`;
+  mediaCache.set(k, url);
+  return url;
+}
+async function paintMedia(b) {
+  const want = !reduce.matches && b.scene?.id ? `scene:${b.scene.id}:${b.scene.opacity ?? 0.5}:${dark()}`
+             : !reduce.matches && b.video?.id ? `video:${b.video.id}:${b.video.opacity ?? 0.35}:${dark()}`
+             : b.image?.id ? `image:${b.image.id}:${b.image.opacity ?? 0.35}:${dark()}` : "";
+  if (!want) { clearMedia(); return; }
+  if (want === mediaKey && mediaEl) return;
+  mediaKey = want;
+  try {
+    if (want.startsWith("scene:")) {
+      const html = await fetchSceneHtml(b.scene.id);
+      if (mediaKey !== want || !html) return;
+      const f = document.createElement("iframe");
+      f.sandbox = "allow-scripts";
+      f.srcdoc = html;
+      mountMediaEl(f, Math.min(0.95, Math.max(0.12, b.scene.opacity ?? 0.5)));
+    } else if (want.startsWith("video:")) {
+      const url = await fetchVideoUrl(b.video.id);
+      if (mediaKey !== want || !url) return;
+      const v = document.createElement("video");
+      v.src = url; v.autoplay = true; v.loop = true; v.muted = true; v.playsInline = true;
+      mountMediaEl(v, Math.min(0.85, Math.max(0.12, b.video.opacity ?? 0.35)));
+      v.play().catch(() => {});
+    } else if (want.startsWith("image:")) {
+      const url = await fetchImageUrl(b.image.id);
+      if (mediaKey !== want || !url) return;
+      const img = document.createElement("img");
+      img.src = url;
+      mountMediaEl(img, Math.min(0.85, Math.max(0.12, b.image.opacity ?? 0.35)));
+    }
+  } catch {
+    mediaKey = "";
+    setTimeout(() => { const c = custom(); if (c && current().startsWith("custom:")) paintMedia(c.background || {}); }, 2000);
+  }
+}
+
 // ---- custom theme: colors, font, background, css ---------------------------------------------------------------
 function tile(pat, color) {
   const g = pat.gap || 64, c = document.createElement("canvas"), d = devicePixelRatio || 1;
@@ -112,8 +207,10 @@ function paintCustom(t) {
   if (t.css) { if (!st) { st = document.createElement("style"); st.id = "theme-css"; document.head.append(st); } st.textContent = t.css; }
   else st?.remove();
   document.querySelectorAll('meta[name="theme-color"]').forEach((x) => x.setAttribute("content", m.bg));
+  paintMedia(b);
 }
 function clearCustom() {
+  clearMedia();
   for (const k of [...VARS, "sans"]) root.style.removeProperty(`--${k}`);
   for (const k of ["backgroundImage", "backgroundAttachment", "backgroundSize", "backgroundRepeat", "backgroundPosition"]) document.body.style[k] = "";
   root.classList.remove("has-bg"); document.getElementById("theme-css")?.remove();
@@ -228,6 +325,8 @@ export function initTheme() {
   });
   apply();
   reduce.addEventListener("change", apply);
+  // Sync latest theme definition from Mac once connected so edits on another device apply automatically
+  setTimeout(() => { if (current().startsWith("custom:")) load().catch(() => {}); }, 1500);
   const b = document.getElementById("theme-btn");
   b?.addEventListener("click", () => openPicker(b));
 }
