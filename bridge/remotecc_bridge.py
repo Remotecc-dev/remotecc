@@ -5001,12 +5001,15 @@ def op_theme_delete(req, dev):
 
 
 def op_theme_image(req, dev):
-    p = themes.image_path(STATE, str(req.get("id") or ""))
+    img_id = str(req.get("img") or req.get("id") or "")
+    p = themes.image_path(STATE, img_id)
     if not p:
+        log("theme.image 404", img_id)
         return 404, {"error": "Theme image not found on this Mac"}
     raw = p.read_bytes()
     if len(raw) > 4 * 1024 * 1024:
         return 413, {"error": "Theme image too large"}
+    log("theme.image ↑", img_id, f"{len(raw) // 1024}KB")
     return 200, {"data": base64.b64encode(raw).decode(), "ext": p.suffix.lstrip(".") or "jpg"}
 
 
