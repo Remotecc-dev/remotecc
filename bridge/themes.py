@@ -158,6 +158,12 @@ def clean(t: dict) -> dict:
     img = bg.get("image") if isinstance(bg.get("image"), dict) else {}
     if isinstance(img.get("id"), str) and IMG_ID.match(img["id"]):
         b["image"] = {"id": img["id"], "opacity": round(_num(img.get("opacity"), 0.1, 0.85, 0.45), 2)}
+    vid = bg.get("video") if isinstance(bg.get("video"), dict) else {}
+    if isinstance(vid.get("id"), str) and IMG_ID.match(vid["id"]):
+        b["video"] = {"id": vid["id"], "opacity": round(_num(vid.get("opacity"), 0.1, 0.9, 0.65), 2)}
+    sc = bg.get("scene") if isinstance(bg.get("scene"), dict) else {}
+    if isinstance(sc.get("id"), str) and IMG_ID.match(sc["id"]):
+        b["scene"] = {"id": sc["id"], "opacity": round(_num(sc.get("opacity"), 0.1, 1.0, 0.8), 2)}
     out["background"] = b
     p = t.get("particles") if isinstance(t.get("particles"), dict) else {}
     kind = p.get("kind") if p.get("kind") in PARTICLES else "none"
@@ -235,6 +241,24 @@ def image_path(state: Path, img_id: str) -> Path | None:
         if p.is_file():
             return p
     return None
+
+
+def video_path(state: Path, vid_id: str) -> Path | None:
+    if not isinstance(vid_id, str) or not IMG_ID.match(vid_id):
+        return None
+    d = state / "theme-media"
+    for ext in ("mp4", "mov", "m4v"):
+        p = d / f"{vid_id}.{ext}"
+        if p.is_file():
+            return p
+    return None
+
+
+def scene_path(state: Path, scene_id: str) -> Path | None:
+    if not isinstance(scene_id, str) or not IMG_ID.match(scene_id):
+        return None
+    p = state / "theme-media" / f"{scene_id}.html"
+    return p if p.is_file() else None
 
 
 def claude_runner(claude: str, env: dict, cwd: str, model: str):

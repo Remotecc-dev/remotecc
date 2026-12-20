@@ -5013,6 +5013,42 @@ def op_theme_image(req, dev):
     return 200, {"data": base64.b64encode(raw).decode(), "ext": p.suffix.lstrip(".") or "jpg"}
 
 
+def op_theme_video(req, dev):
+    """Chunked fetch for a theme background video (~/.remotecc/theme-media/<vid>.mp4).
+    Uses 'vid' (not 'id', which MacLink.send overwrites with the request UUID)."""
+    vid_id = str(req.get("vid") or "")
+    p = themes.video_path(STATE, vid_id)
+    if not p:
+        log("theme.video 404", vid_id)
+        return 404, {"error": "Theme video not found on this Mac"}
+    size = p.stat().st_size
+    if size > 20 * 1024 * 1024:
+        return 413, {"error": "Theme video too large"}
+    offset = max(0, min(size, int(req.get("offset") or 0)))
+    length = max(1, min(512 * 1024, int(req.get("length") or 384 * 1024)))
+    with p.open("rb") as f:
+        f.seek(offset)
+        chunk = f.read(length)
+    if offset == 0:
+        log("theme.video ↑", vid_id, f"{size // 1024}KB")
+    return 200, {"size": size, "offset": offset, "ext": p.suffix.lstrip(".") or "mp4",
+                 "data": base64.b64encode(chunk).decode()}
+
+
+def op_theme_scene(req, dev):
+    """Fetch a self-contained HTML/WebGL/Three.js background scene (~/.remotecc/theme-media/<scene>.html)."""
+    scene_id = str(req.get("scene") or "")
+    p = themes.scene_path(STATE, scene_id)
+    if not p:
+        log("theme.scene 404", scene_id)
+        return 404, {"error": "Theme scene not found on this Mac"}
+    raw = p.read_bytes()
+    if len(raw) > 512 * 1024:
+        return 413, {"error": "Theme scene too large"}
+    log("theme.scene ↑", scene_id, f"{len(raw) // 1024}KB")
+    return 200, {"html": raw.decode("utf-8", errors="replace")}
+
+
 # ---------------------------------------------------------------- the iOS app, upgraded through this bridge
 # The app asks for appconfig.json when it connects (feature switches, text overrides, notices) and for small web screens
 # (webapp-<name>.html) it shows in WebKit. Both ship inside the signed release, so changing the app's behaviour is a
@@ -5082,7 +5118,9 @@ TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_wid
               "memory.delete": op_memory_delete, "memory.dreams": op_memory_dreams, "memory.undo": op_memory_undo,
               "gh.status": op_gh_status, "gh.repos": op_gh_repos, "gh.clone": op_gh_clone, "gh.login": op_gh_login,
               "theme.list": op_theme_list, "theme.make": op_theme_make, "theme.save": op_theme_save,
-              "theme.delete": op_theme_delete, "theme.image": op_theme_image, "app.config": op_app_config, "bundle.get": op_bundle_get}
+              "theme.delete": op_theme_delete, "theme.image": op_theme_image,
+              "theme.video": op_theme_video, "theme.scene": op_theme_scene,
+              "app.config": op_app_config, "bundle.get": op_bundle_get}
 
 
 def main():
