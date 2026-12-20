@@ -1705,7 +1705,19 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     # agy has no system-prompt flag: the RemoteCC hints ride on the first message only (the conversation keeps them).
     first = not conv
     need_suggest_hint = bool(conv and not conv.get("hasSuggestHint") and not is_compact)
-    prompt_body = f"[RemoteCC] {hints}\n\n---\n\n{text}" if first else (f"[RemoteCC]{AGY_SUGGEST_HINT}\n\n---\n\n{text}" if need_suggest_hint else text)
+    steer = conv.pop("interrupted", None) if (conv and not is_compact) else None
+    steer_prefix = ""
+    if isinstance(steer, dict) and time.time() - float(steer.get("ts") or 0) < 600:
+        recent = "\n".join(f"- {s}" for s in (steer.get("steps") or [])[-6:])
+        steer_prefix = (
+            "[RemoteCC Soft-Steer] The user sent this guidance while your previous turn was still running.\n"
+            f"Previous task in progress: {steer.get('task') or '(see conversation history)'}\n"
+            + (f"Recent steps before interruption:\n{recent}\n" if recent else "")
+            + "IMPORTANT: Do NOT abandon the previous coding task unless the user explicitly asks to cancel or switch tasks. "
+              "Incorporate the user's new guidance below and continue completing the work cleanly from where you left off.\n\n---\n\n"
+        )
+        log("soft-steer", rid[:8], "agy", sid[:8])
+    prompt_body = f"[RemoteCC] {hints}\n\n---\n\n{text}" if first else (f"[RemoteCC]{AGY_SUGGEST_HINT}\n\n---\n\n{steer_prefix}{text}" if need_suggest_hint else f"{steer_prefix}{text}")
     cmd = [CONFIG["agy"], "--output-format", "stream-json", "--model", model] + agy_args(profile)
     cmd += (["--conversation", sid] if sid else []) + ["--print=" + prompt_body]
     log("run", rid[:8], "agy session", sid[:8] or "(new)", profile, model, cwd)
@@ -1838,6 +1850,14 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     log("done", rid[:8], status, "agy", new_sid[:8] if new_sid else "")
     if new_sid:
         conv["turns"].append({"role": "assistant", "text": reply or (f"⚠️ {err}" if err else ""), "ts": now().isoformat()})
+        if status == "cancelled" and not is_compact:
+            conv["interrupted"] = {
+                "task": view[:300],
+                "steps": [steps[k].splitlines()[0][:140] for k in order[-6:] if steps[k].strip()],
+                "ts": int(time.time()),
+            }
+        elif status == "done":
+            conv.pop("interrupted", None)
         conv.update(state="idle", activity="")
         agy_save(conv)
     try:
