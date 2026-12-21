@@ -277,7 +277,11 @@ async function load() {
   try { list = (await tunnel.op("theme.list", {}, 20_000)).themes || []; say(""); }
   catch (e) { say(e.message, true); }
   const c = custom(), cur = current();   // the active theme changed on another device (made "darker" there): take it
-  if (c && cur.startsWith("custom:")) { const fresh = list.find((t) => `custom:${t.id}` === cur); if (fresh && fresh.updatedAt !== c.updatedAt) setTheme(cur, fresh); }
+  if (c && cur.startsWith("custom:")) {
+    const fresh = list.find((t) => `custom:${t.id}` === cur);
+    if (fresh && fresh.updatedAt !== c.updatedAt) setTheme(cur, fresh);
+    else if (fresh && !mediaEl) paintMedia(fresh.background || {});
+  }
   render();
 }
 async function make() {
@@ -325,8 +329,16 @@ export function initTheme() {
   });
   apply();
   reduce.addEventListener("change", apply);
-  // Sync latest theme definition from Mac once connected so edits on another device apply automatically
-  setTimeout(() => { if (current().startsWith("custom:")) load().catch(() => {}); }, 1500);
+  // Sync latest theme definition & media from Mac as soon as the tunnel comes online
+  let synced = false;
+  const syncWhenOnline = () => {
+    if (!tunnel.macOnline || !current().startsWith("custom:")) return;
+    if (synced && mediaEl) return;
+    synced = true;
+    load().catch(() => { synced = false; });
+  };
+  tunnel.addEventListener("presence", syncWhenOnline);
+  setTimeout(syncWhenOnline, 1500);
   const b = document.getElementById("theme-btn");
   b?.addEventListener("click", () => openPicker(b));
 }
