@@ -3155,6 +3155,18 @@ def poll_inbox(uid):
             if sid not in held and not req.get("kind") and not req.get("interrupt") and not req.get("switchTo") \
                     and not (req.get("text") or "").strip().startswith("/") and wait_for_turn(rid, req, sid):
                 continue
+            # For agy sessions (no live stdin injection mid-turn): auto-convert queued user messages into Soft-Steer
+            # so the user never has to tap "Stop & send now" — run_agy saves the in-progress task/steps and resumes it.
+            if not req.get("kind") and not req.get("interrupt") and not req.get("switchTo") and not req.get("fromChild") \
+                    and not (req.get("text") or "").strip().startswith("/") \
+                    and (req.get("agent") == "agy" or (AGY_ID.fullmatch(sid) and (AGY_DIR / f"{sid}.json").is_file())):
+                for other, osid in list(_run_sid.items()):
+                    proc = _running.get(other)
+                    if osid == sid and proc and other not in _stopped:
+                        log("auto-steer", other[:8], "for", rid[:8])
+                        _stopped[other] = True
+                        seal(other)
+                        os.killpg(proc.pid, signal.SIGTERM)
             held.add(sid)
         if rid in _running or (sid and not fork and sid in _busy_sessions):
             continue  # one turn at a time per session (side branches run alongside); stays pending until free
