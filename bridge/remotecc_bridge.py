@@ -326,6 +326,15 @@ def lookup_uid():  # wire id — the iOS app depends on it
     return "local"   # one owner per Mac: whoever paired their devices with it
 
 
+ROUTINE_HINT = (" To create or manage recurring scheduled AI tasks (routines), run `remotecc-routine`: "
+                "`remotecc-routine list`, "
+                "`remotecc-routine save --name \"…\" --cwd PATH --prompt \"…\" --schedule hourly|every_4h|every_6h|daily|weekly|manual "
+                "[--hour N] [--minute N] [--weekday 0-6] [--icon EMOJI] [--agent agy|claude] [--id ID] [--disabled]`, "
+                "`remotecc-routine delete ID`, or `remotecc-routine run ID`. "
+                "Use this when the user asks to set up a routine or recurring check/report.")
+PROJECT_HINT = (" Projects on this Mac can message each other: when the user asks for information, APIs, design, or status from another project, "
+                "run `remotecc-project list` to see available projects and `remotecc-project ask <project> \"<question>\"` to message that project in its own context and bring the answer back to this chat.")
+
 ARTIFACT_HINT = ("The user reads this chat in the RemoteCC phone app or at remotecc.dev. When a visual or interactive result helps (report, chart, "
                  "dashboard, mockup, slides, mini app), write one self-contained HTML file (inline CSS/JS; CDN libraries ok) and run "
                  "`remotecc-artifact FILE.html --title \"…\"`; put the printed remotecc://artifact/… link on its own line in your reply — the app "
@@ -348,7 +357,8 @@ ARTIFACT_HINT = ("The user reads this chat in the RemoteCC phone app or at remot
                  "`size`: caption|footnote|body|headline|title|large|hero, `weight`, `color`, `mono`, `lines`), `icon` (`name` SF Symbol, `color`), "
                  "`badge` (`text`, `color`), `metric` (`label`, `value`, `delta`, `deltaColor`), `progress` (`value`, `total`, `label`, `color`), "
                  "`sparkline` (`values`: [num], `color`), `list` (`items`: [{title, subtitle, badge, icon, checkKey}]), `divider`, `spacer`, "
-                 "and interactive `button` (`label`, `icon`, `style`: tinted|filled|compact, `color`, `action`: `{type: \"increment|toggle|set|reset\", key, by, min, max, value, keys}`).")
+                 "and interactive `button` (`label`, `icon`, `style`: tinted|filled|compact, `color`, `action`: `{type: \"increment|toggle|set|reset\", key, by, min, max, value, keys}`)."
+                 + ROUTINE_HINT + PROJECT_HINT)
 
 NOTIFY_HINT = (" End every reply with one last line `⤷ <summary>`: at most ~120 characters, in the user's language — what you "
                "did and, if anything, what the user needs to do next. Their phone shows that line as the notification.")
@@ -4113,7 +4123,7 @@ def dream_session(uid, rid, req):
 
 
 BRIDGE_DIR = pathlib.Path(__file__).resolve().parent
-CLI_TOOLS = ("remotecc-artifact", "remotecc-widget", "remotecc-secret", "remotecc-resume")
+CLI_TOOLS = ("remotecc-artifact", "remotecc-widget", "remotecc-routine", "remotecc-project", "remotecc-secret", "remotecc-resume")
 
 
 def _version():
@@ -4128,6 +4138,8 @@ def link_tools():
     env = f'REMOTECC_DIR="{tunnel_mod.DIR}" REMOTECC_STORE="{CONFIG["store"]}"'
     tools = {"remotecc-artifact": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" artifact "$@"',
              "remotecc-widget": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" widget "$@"',
+             "remotecc-routine": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" routine "$@"',
+             "remotecc-project": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" project "$@"',
              "remotecc-send": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" send "$@"',
              "remotecc-secret": f'{env} exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc_tools.py"}" secret "$@"',
              "remotecc-resume": f'exec "{sys.executable}" -I "{BRIDGE_DIR / "remotecc-resume"}" "$@"',
@@ -4562,7 +4574,7 @@ def heartbeat(uid):
             # restart.sh waiting for running turns: new ones are held until then (the app says why they wait)
             "restarting": RESTART.exists(), "runningCount": len([r for r in _running if r not in _injected_ids]), "tools": [t for t in CLI_TOOLS if (HOME / ".local/bin" / t).exists()],
             "procs": _procs_safe(),
-            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch", "widgets"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
+            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch", "widgets", "routines"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
 
 
 def self_update_loop():
@@ -5146,6 +5158,144 @@ def op_bundle_get(req, dev):
     return 200, {"file": f.name, "html": base64.b64encode(html).decode(), "manifest": base64.b64encode(manifest).decode(), "sig": sig}
 
 
+# ---------------------------------------------------------------- routines (scheduled recurring AI tasks)
+_routine_running = set()
+_routine_running_lock = threading.Lock()
+_routine_uid = {"v": None}
+
+
+def _execute_routine(rid):
+    try:
+        r = remotecc_tools.routine_get(rid)
+        if not r:
+            return
+        agent = r.get("agent") or "agy"
+        log("routine start", rid, agent, r.get("name", ""))
+        updated = remotecc_tools.routine_run_sync(
+            rid,
+            agy_bin=CONFIG.get("agy"),
+            claude_bin=CONFIG.get("claude"),
+            agy_model=CONFIG.get("agy_model") or "gemini-4-neon-medium",
+            env=profile_env(agent),
+            timeout=600,
+            full_access=(tunnel_mod.setting("access") == "full"),
+            redact_fn=redact,
+            mark_running=False,
+        )
+        if not updated:
+            return
+        status = updated.get("lastStatus") or "done"
+        summary = updated.get("lastSummary") or ""
+        log("routine done", rid, status, summary[:80])
+        uid = _routine_uid["v"]
+        if uid:
+            notify(
+                uid,
+                "error" if status == "error" else "done",
+                sid=updated.get("lastSessionId") or "",
+                title=f"{updated.get('icon') or '⏰'} {updated.get('name') or 'Routine'}",
+                text=summary or ("Completed" if status == "done" else "Failed"),
+            )
+    except Exception as e:
+        log("routine failed", rid, type(e).__name__, str(e)[:200])
+        remotecc_tools.routine_update_state(rid, lastStatus="error", lastSummary=redact(str(e))[:240])
+    finally:
+        with _routine_running_lock:
+            _routine_running.discard(rid)
+
+
+def run_routine_bg(rid, advance_next=False):
+    rid = str(rid or "").strip()
+    r = remotecc_tools.routine_get(rid)
+    if not r:
+        return False
+    with _routine_running_lock:
+        if rid in _routine_running:
+            return False
+        _routine_running.add(rid)
+    now_ts = time.time()
+    updates = {"lastRunAt": int(now_ts), "lastStatus": "running"}
+    if advance_next or (r.get("enabled", True) and r.get("schedule") != "manual" and (r.get("nextRunAt") or 0) <= now_ts):
+        updates["nextRunAt"] = remotecc_tools.routine_compute_next(r, now_ts=now_ts)
+    remotecc_tools.routine_update_state(rid, **updates)
+    threading.Thread(target=_execute_routine, args=(rid,), daemon=True).start()
+    return True
+
+
+def routine_loop(uid):
+    _routine_uid["v"] = uid
+    time.sleep(15)
+    while True:
+        try:
+            if not RESTART.exists():
+                now_ts = time.time()
+                for r in remotecc_tools.routine_list():
+                    if not r.get("enabled", True):
+                        continue
+                    nxt = int(r.get("nextRunAt") or 0)
+                    if nxt > 0 and now_ts >= nxt:
+                        run_routine_bg(r["id"], advance_next=True)
+        except Exception as e:
+            log("routine loop error:", e)
+        time.sleep(60)
+
+
+def op_routine_list(req, dev):
+    return 200, {"routines": remotecc_tools.routine_list()}
+
+
+def op_routine_save(req, dev):
+    spec = req.get("routine")
+    if not isinstance(spec, dict):
+        return 400, {"error": "Invalid routine payload"}
+    rid = str(req.get("rid") or req.get("routineId") or "").strip()
+    try:
+        saved = remotecc_tools.routine_save(spec, rid)
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    return 200, {"routine": saved, "routines": remotecc_tools.routine_list()}
+
+
+def op_routine_delete(req, dev):
+    rid = str(req.get("rid") or req.get("routineId") or "").strip()
+    if not rid:
+        return 400, {"error": "Missing routine id"}
+    remotecc_tools.routine_delete(rid)
+    return 200, {"routines": remotecc_tools.routine_list()}
+
+
+def op_routine_run(req, dev):
+    rid = str(req.get("rid") or req.get("routineId") or "").strip()
+    if not rid or not remotecc_tools.routine_get(rid):
+        return 404, {"error": "Routine not found"}
+    started = run_routine_bg(rid)
+    out = {"ok": True, "routines": remotecc_tools.routine_list()}
+    if not started:
+        out["alreadyRunning"] = True
+    return 200, out
+
+
+def op_project_list(req, dev):
+    return 200, {"projects": remotecc_tools.project_list()}
+
+
+def op_project_ask(req, dev):
+    access = tunnel_mod.setting("access") if hasattr(tunnel_mod, "setting") else "full"
+    if access == "readonly":
+        return 403, {"error": "Cross-project ask is disabled in read-only mode"}
+    target = str(req.get("project") or req.get("cwd") or "")
+    question = str(req.get("question") or "")
+    try:
+        res = remotecc_tools.project_ask(target, question, agy_bin=CONFIG.get("agy"),
+                                         env=profile_env("agy"), timeout=90,
+                                         redact_fn=redact, full_access=(access == "full"))
+        return 200, res
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    except Exception as e:
+        return 500, {"error": str(e)[:400]}
+
+
 TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_widget, "media": op_media, "secret.set": op_secret_set,
               "secret.delete": op_secret_delete, "secret.reveal": op_secret_reveal, "secret.fetch": op_secret_fetch,
               "memory.projects": op_memory_projects, "memory.files": op_memory_files, "memory.write": op_memory_write,
@@ -5154,6 +5304,9 @@ TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_wid
               "theme.list": op_theme_list, "theme.make": op_theme_make, "theme.save": op_theme_save,
               "theme.delete": op_theme_delete, "theme.image": op_theme_image,
               "theme.video": op_theme_video, "theme.scene": op_theme_scene,
+              "routine.list": op_routine_list, "routine.save": op_routine_save,
+              "routine.delete": op_routine_delete, "routine.run": op_routine_run,
+              "project.list": op_project_list, "project.ask": op_project_ask,
               "app.config": op_app_config, "bundle.get": op_bundle_get}
 
 
@@ -5193,9 +5346,11 @@ def main():
         try:
             if not uid:
                 uid = os.environ.get("REMOTECC_UID") or lookup_uid()
+                _routine_uid["v"] = uid
                 log("uid", uid)
                 if not once:
                     threading.Thread(target=heartbeat_loop, args=(uid,), daemon=True).start()
+                    threading.Thread(target=routine_loop, args=(uid,), daemon=True).start()
                     if git_checkout():
                         if CONFIG.get("self_update"):
                             threading.Thread(target=self_update_loop, daemon=True).start()
