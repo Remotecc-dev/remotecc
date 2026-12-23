@@ -1710,11 +1710,13 @@ def run_agy(uid, rid, req, sid, profile, cwd):
     if isinstance(steer, dict) and time.time() - float(steer.get("ts") or 0) < 600:
         recent = "\n".join(f"- {s}" for s in (steer.get("steps") or [])[-6:])
         steer_prefix = (
-            "[RemoteCC Soft-Steer] The user sent this guidance while your previous turn was still running.\n"
+            "[RemoteCC Soft-Steer] The user sent this message while your previous turn was still running.\n"
             f"Previous task in progress: {steer.get('task') or '(see conversation history)'}\n"
             + (f"Recent steps before interruption:\n{recent}\n" if recent else "")
-            + "IMPORTANT: Do NOT abandon the previous coding task unless the user explicitly asks to cancel or switch tasks. "
-              "Incorporate the user's new guidance below and continue completing the work cleanly from where you left off.\n\n---\n\n"
+            + "IMPORTANT:\n"
+              "1. FIRST, reply immediately in 1-2 short sentences (visible text BEFORE calling any tool) to acknowledge or directly answer the user's new message, so the user never sees silence.\n"
+              "2. If the user is asking a question or giving a new/different task, answer or handle it directly instead of blindly restarting long scripts.\n"
+              "3. If the user is steering the previous coding task, incorporate their guidance and continue completing the work cleanly from where you left off.\n\n---\n\n"
         )
         log("soft-steer", rid[:8], "agy", sid[:8])
     prompt_body = f"[RemoteCC] {hints}\n\n---\n\n{text}" if first else (f"[RemoteCC]{AGY_SUGGEST_HINT}\n\n---\n\n{steer_prefix}{text}" if need_suggest_hint else f"{steer_prefix}{text}")
