@@ -2299,7 +2299,7 @@ def run_venice(uid, rid, req, sid, profile, cwd):
             last_push = time.time()
 
     try:
-        for _step in range(12 if allow_shell else 1):
+        while True:
             if handle._cancelled or _stopped.get(rid):
                 break
             payload = {"model": model, "messages": api_msgs, "stream": True}
