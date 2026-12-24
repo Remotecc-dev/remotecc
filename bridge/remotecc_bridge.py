@@ -75,6 +75,7 @@ CODEX_HOME = pathlib.Path(os.path.expanduser(CONFIG["codex_home"] or os.environ.
 CONFIG["agy"] = CONFIG["agy"] or shutil.which(
     "agy", path=f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
 AGY_DIR = HOME / ".remotecc/agy"   # agy keeps its history in SQLite/protobuf: the bridge writes its own transcript per conversation
+VENICE_DIR = HOME / ".remotecc/venice"  # Venice.ai uncensored sessions (auto-deleted permanently per TTL config)
 
 BASE = "local/documents"
 DOC_PREFIX = f"projects/{CONFIG['project']}/databases/(default)/documents"
@@ -605,10 +606,10 @@ def chain_back(sid, limit=8):
 
 
 def session_agent(sid):
-    return "codex" if codex_file(sid) else "agy" if agy_file(sid) else "claude"
+    return "codex" if codex_file(sid) else "agy" if agy_file(sid) else "venice" if venice_file(sid) else "claude"
 
 
-AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy (Gemini)"}
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "agy": "agy (Gemini)", "venice": "Venice (Uncensored)"}
 
 
 def handoff_brief(sid, cwd, to, max_turns=12, cut=700):
@@ -617,9 +618,9 @@ def handoff_brief(sid, cwd, to, max_turns=12, cut=700):
     turns = []
     for s_id in chain_back(sid):
         agent = session_agent(s_id)
-        p = codex_file(s_id) if agent == "codex" else agy_file(s_id) if agent == "agy" else next(PROJECTS.glob(f"*/{s_id}.jsonl"), None)
+        p = codex_file(s_id) if agent == "codex" else agy_file(s_id) if agent == "agy" else venice_file(s_id) if agent == "venice" else next(PROJECTS.glob(f"*/{s_id}.jsonl"), None)
         try:
-            s = (parse_codex(p) if agent == "codex" else parse_agy(p) if agent == "agy" else parse_session(p)) if p else None
+            s = (parse_codex(p) if agent == "codex" else parse_agy(p) if agent == "agy" else parse_venice(p) if agent == "venice" else parse_session(p)) if p else None
         except Exception:
             s = None
         if s:
@@ -815,6 +816,11 @@ def scan_sessions(uid, force=None, limit=None):
             scan_agy(uid, force, limit)
         except Exception as e:
             log("agy scan failed", e)
+    if VENICE_DIR.exists() or venice_available():
+        try:
+            scan_venice(uid, force, limit)
+        except Exception as e:
+            log("venice scan failed", e)
     files = sorted((p for p in PROJECTS.glob("*/*.jsonl")), key=lambda p: p.stat().st_mtime, reverse=True)
     picked = files[: limit or CONFIG["max_sessions"]] + [p for p in files if p.stem == force]
     for p in picked:
@@ -1029,7 +1035,7 @@ def is_background(uid, sid, path):
 
 
 def upload_session(uid, sid, p, mtime, key, limit, agent="claude"):
-        s = parse_session(p) if agent == "claude" else parse_codex(p) if agent == "codex" else parse_agy(p)
+        s = parse_session(p) if agent == "claude" else parse_codex(p) if agent == "codex" else parse_venice(p) if agent == "venice" else parse_agy(p)
         _uploaded[sid] = key
         if not s:
             return
@@ -1898,6 +1904,509 @@ def run_agy(uid, rid, req, sid, profile, cwd):
                 threading.Thread(target=suggest_next, args=(uid, new_sid, req.get("text") or "", reply, "agy"), daemon=True).start()
 
 
+# ---------------------------------------------------------------- venice (Venice.ai Uncensored API, zero-log + permanent auto-delete)
+VENICE_MODELS = {
+    "deepseek-v4-1-flash-1214-unrestricted",
+    "deepseek-v4-1-flash-uncensored",
+    "glm-5-3-flash-uncensored",
+    "deepseek-v4-pro",
+    "venice-uncensored-1-2",
+}
+VENICE_DEFAULT_MODEL = "deepseek-v4-1-flash-1214-unrestricted"
+VENICE_CONFIG_FILE = STATE / "venice-config.json"
+VENICE_DEFAULT_CFG = {"enabled": True, "ttlHours": 24.0}
+_venice_cfg_lock = threading.Lock()
+_venice_key_cache = {"at": 0.0, "val": ""}
+VENICE_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "run_shell",
+        "description": "Execute a shell command on this Mac in the session's working directory and return stdout, stderr, and exit code.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to run via /bin/zsh -lc"},
+                "timeout": {"type": "integer", "description": "Timeout in seconds (1-120, default 45)"},
+            },
+            "required": ["command"],
+        },
+    },
+}]
+
+
+VENICE_REASONING_MODELS = {
+    "deepseek-v4-1-flash-1214-unrestricted",
+    "deepseek-v4-1-flash-uncensored",
+    "glm-5-3-flash-uncensored",
+    "deepseek-v4-pro",
+}
+
+
+def _stop_proc(proc):
+    if getattr(proc, "pid", 0):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    elif proc is not None:
+        proc.kill()
+
+
+class _VeniceHandle:
+    """Drop-in handle for _running[rid] so /stop cancels an in-flight Venice HTTP stream or tool subprocess."""
+    pid = 0
+
+    def __init__(self):
+        self._cancelled = False
+        self._resp = None
+        self._sub = None
+
+    def poll(self):
+        return -signal.SIGTERM if self._cancelled else None
+
+    def kill(self):
+        self._cancelled = True
+        sub = self._sub
+        if sub is not None:
+            try:
+                os.killpg(sub.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    sub.kill()
+                except OSError:
+                    pass
+        resp = self._resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    terminate = kill
+
+
+def venice_api_key():
+    """Read VENICE_API_KEY from env or RemoteCC vault (cached 30 s so heartbeats stay cheap)."""
+    env_v = (os.environ.get("VENICE_API_KEY") or "").strip()
+    if env_v:
+        return env_v
+    now_t = time.time()
+    if now_t - _venice_key_cache["at"] < 30:
+        return _venice_key_cache["val"]
+    val = ""
+    try:
+        v = remotecc_tools.secret_get("VENICE_API_KEY")
+        val = (v or "").strip()
+    except Exception:
+        val = ""
+    _venice_key_cache.update(at=now_t, val=val)
+    return val
+
+
+def venice_available():
+    return bool(venice_api_key())
+
+
+def venice_config_read():
+    with _venice_cfg_lock:
+        try:
+            d = json.loads(VENICE_CONFIG_FILE.read_text()) if VENICE_CONFIG_FILE.exists() else {}
+        except (OSError, ValueError):
+            d = {}
+        enabled = bool(d.get("enabled", VENICE_DEFAULT_CFG["enabled"]))
+        try:
+            ttl = float(d.get("ttlHours", VENICE_DEFAULT_CFG["ttlHours"]))
+        except (TypeError, ValueError):
+            ttl = VENICE_DEFAULT_CFG["ttlHours"]
+        if ttl < 0:
+            ttl = 0.0
+        return {"enabled": enabled, "ttlHours": ttl}
+
+
+def venice_config_write(enabled=None, ttl_hours=None):
+    with _venice_cfg_lock:
+        cur = {}
+        try:
+            if VENICE_CONFIG_FILE.exists():
+                cur = json.loads(VENICE_CONFIG_FILE.read_text())
+        except (OSError, ValueError):
+            cur = {}
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        elif "enabled" not in cur:
+            cur["enabled"] = VENICE_DEFAULT_CFG["enabled"]
+        if ttl_hours is not None:
+            try:
+                t = float(ttl_hours)
+            except (TypeError, ValueError):
+                t = VENICE_DEFAULT_CFG["ttlHours"]
+            cur["ttlHours"] = max(0.0, min(8760.0, t))
+        elif "ttlHours" not in cur:
+            cur["ttlHours"] = VENICE_DEFAULT_CFG["ttlHours"]
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = STATE / ".venice-config.tmp"
+        tmp.write_text(json.dumps(cur))
+        os.replace(tmp, VENICE_CONFIG_FILE)
+        return {"enabled": bool(cur["enabled"]), "ttlHours": float(cur["ttlHours"])}
+
+
+def venice_model(req):
+    m = (req.get("model") or "").strip()
+    return m if m in VENICE_MODELS else VENICE_DEFAULT_MODEL
+
+
+def venice_file(sid):
+    if not sid or not AGY_ID.fullmatch(sid):
+        return None
+    f = VENICE_DIR / f"{sid}.json"
+    return f if f.exists() else None
+
+
+def venice_load(sid):
+    f = venice_file(sid)
+    try:
+        return json.loads(f.read_text()) if f else None
+    except (OSError, ValueError):
+        return None
+
+
+def venice_save(d):
+    VENICE_DIR.mkdir(parents=True, exist_ok=True)
+    d["updatedAt"] = time.time()
+    tmp = VENICE_DIR / f".{d['id']}.tmp"
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, VENICE_DIR / f"{d['id']}.json")
+
+
+def parse_venice(path):
+    try:
+        d = json.loads(pathlib.Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    turns = [t for t in d.get("turns") or [] if t.get("text")]
+    if not turns:
+        return None
+    working = d.get("state") == "working" and d.get("id") in list(_run_sid.values())
+    return {"title": d.get("title") or "Venice session", "cwd": d.get("cwd") or str(HOME), "turns": turns,
+            "activity": d.get("activity", "") if working else "", "state": "working" if working else "idle",
+            "lastAt": turns[-1].get("ts") or "", "contextTokens": int(d.get("contextTokens") or 0),
+            "model": d.get("model", ""), "tokens": int(d.get("tokens") or 0), "source": "app"}
+
+
+def venice_delete_session(uid, sid):
+    """Permanently delete a Venice session transcript and its inbox docs from disk and localstore."""
+    f = VENICE_DIR / f"{sid}.json"
+    rids = []
+    try:
+        if f.exists():
+            d = json.loads(f.read_text())
+            rids = [str(r) for r in (d.get("rids") or []) if r]
+    except (OSError, ValueError):
+        pass
+    try:
+        f.unlink(missing_ok=True)
+    except OSError:
+        pass
+    _uploaded.pop(sid, None)
+    _uploaded_titles.pop(sid, None)
+    if uid:
+        try:
+            api("DELETE", f"{BASE}/clo/{uid}/terminalSessions/{sid}")
+        except Exception as e:
+            log("venice delete doc failed", sid[:8], e)
+        for rid in rids:
+            try:
+                api("DELETE", f"{BASE}/clo/{uid}/terminalInbox/{rid}")
+            except Exception:
+                pass
+
+
+def sweep_venice(uid):
+    """Permanently delete Venice sessions older than the configured TTL when enabled."""
+    cfg = venice_config_read()
+    if not cfg["enabled"] or cfg["ttlHours"] <= 0 or not VENICE_DIR.exists():
+        return 0
+    cutoff = time.time() - cfg["ttlHours"] * 3600.0
+    running = set(list(_run_sid.values()))
+    deleted = 0
+    for p in list(VENICE_DIR.glob("*.json")):
+        sid = p.stem
+        if sid in running:
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < cutoff:
+            venice_delete_session(uid, sid)
+            deleted += 1
+    if deleted:
+        log("venice auto-deleted", deleted, "expired session(s)")
+    return deleted
+
+
+def scan_venice(uid, force=None, limit=None):
+    sweep_venice(uid)
+    files = []
+    if VENICE_DIR.exists():
+        for p in list(VENICE_DIR.glob("*.json")):
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+    files.sort(key=lambda x: x[0], reverse=True)
+    picked = files[: limit or CONFIG["max_sessions"]] + [(mt, p) for mt, p in files if p.stem == force]
+    running = set(list(_run_sid.values()))
+    for mtime, p in picked:
+        sid = p.stem
+        if sid in running and sid != force:
+            continue
+        key = (mtime, False, time.time() - mtime < 90, answered(sid, mtime))
+        if _uploaded.get(sid) == key and sid != force:
+            continue
+        try:
+            upload_session(uid, sid, p, mtime, key, limit, agent="venice")
+        except Exception as e:
+            log("venice session failed", sid[:8], e)
+
+
+def _venice_stream_turn(key, payload, handle, on_delta):
+    """One streaming chat completion request to Venice.ai; returns (content, tool_calls, usage_tokens)."""
+    req = urllib.request.Request(
+        "https://api.venice.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "User-Agent": "remotecc-bridge/1.0",
+        },
+        method="POST",
+    )
+    content = ""
+    tool_calls = {}
+    used = 0
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        handle._resp = resp
+        try:
+            for raw in resp:
+                if handle._cancelled:
+                    break
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data)
+                except ValueError:
+                    continue
+                u = ev.get("usage") or {}
+                if u.get("total_tokens"):
+                    used = int(u["total_tokens"])
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                if delta.get("content"):
+                    content += delta["content"]
+                    on_delta(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    slot = tool_calls.setdefault(idx, {"id": tc.get("id") or f"call_{idx}", "type": "function",
+                                                       "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+        finally:
+            handle._resp = None
+    calls = [tool_calls[i] for i in sorted(tool_calls)]
+    return content, calls, used
+
+
+def run_venice(uid, rid, req, sid, profile, cwd):
+    path = f"clo/{uid}/terminalInbox/{rid}"
+    key = venice_api_key()
+    if not key:
+        return set_doc(path, {"status": "error", "error": "VENICE_API_KEY is not set in RemoteCC secrets on this Mac",
+                              "editedAt": now()}, ["status", "error", "editedAt"])
+    if req.get("fork") or req.get("child"):
+        return set_doc(path, {"status": "error", "error": "btw and sub-sessions aren't available for Venice sessions",
+                              "editedAt": now()}, ["status", "error", "editedAt"])
+    conv = venice_load(sid) if sid else None
+    if sid and not conv:
+        return set_doc(path, {"status": "error", "error": "Venice conversation not found (it may have auto-deleted)",
+                              "editedAt": now()}, ["status", "error", "editedAt"])
+    text = prompt_for(rid, req)
+    model = venice_model(req)
+    new_sid = sid or str(uuid.uuid4())
+    allow_shell = profile.endswith("yolo") and tunnel_mod.setting("access") == "full"
+    log("run", rid[:8], "venice session", new_sid[:8], profile, model, "shell" if allow_shell else "chat", cwd)
+    set_doc(path, {"status": "running", "resultSessionId": new_sid, "startedAt": now(), "editedAt": now()},
+            ["status", "resultSessionId", "startedAt", "editedAt"])
+    view = _agy_user_view(text)
+    conv = conv or {"id": new_sid, "cwd": cwd,
+                    "title": view.splitlines()[0][:100] if not view.startswith(("📎", "🖼")) else "Venice session",
+                    "turns": [], "rids": []}
+    rids = conv.setdefault("rids", [])
+    if rid not in rids:
+        rids.append(rid)
+    conv["turns"].append({"role": "user", "text": view, "ts": now().isoformat()})
+    conv.update(state="working", activity="Thinking…", model=model)
+
+    handle = _VeniceHandle()
+    _running[rid] = handle
+    _run_sid[rid] = new_sid
+    venice_save(conv)
+
+    effort_raw = (req.get("effort") or "").strip().lower()
+    effort_map = {"low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "none": "none"}
+    effort = effort_map.get(effort_raw) if model in VENICE_REASONING_MODELS else None
+
+    sys_prompt = (
+        "You are an uncensored, direct assistant running via Venice.ai (zero data retention). "
+        "Reply in the user's language (Vietnamese if they write Vietnamese). "
+        + (f"You have a `run_shell` tool running on this Mac in `{cwd}`. Use it whenever checking live websites, DNS, network, files, or running commands instead of guessing. " if allow_shell else "")
+        + NOTIFY_HINT
+    )
+    api_msgs = [{"role": "system", "content": sys_prompt}]
+    for t in conv["turns"]:
+        role = "user" if t.get("role") == "user" else "assistant"
+        body = t.get("text") or ""
+        if role == "assistant":
+            body = "\n".join(l for l in body.splitlines() if not l.startswith("🔧")).strip()
+        if body:
+            api_msgs.append({"role": role, "content": body})
+
+    parts = []
+    last_push = 0.0
+    err = None
+    total_tokens = 0
+
+    def current_reply():
+        return "\n\n".join(p for p in parts if p.strip()).strip()
+
+    def push_progress(force_push=False):
+        nonlocal last_push
+        if force_push or time.time() - last_push > 0.7:
+            set_doc(path, {"reply": redact(current_reply()), "resultSessionId": new_sid, "editedAt": now()},
+                    ["reply", "resultSessionId", "editedAt"])
+            venice_save(conv)
+            last_push = time.time()
+
+    try:
+        for _step in range(12 if allow_shell else 1):
+            if handle._cancelled or _stopped.get(rid):
+                break
+            payload = {"model": model, "messages": api_msgs, "stream": True}
+            if effort:
+                payload["reasoning_effort"] = effort
+            if allow_shell:
+                payload["tools"] = VENICE_TOOLS
+            parts.append("")
+            idx = len(parts) - 1
+
+            def on_delta(chunk, i=idx):
+                parts[i] += chunk
+                conv["activity"] = "Writing…"
+                push_progress()
+
+            try:
+                content, tool_calls, used = _venice_stream_turn(key, payload, handle, on_delta)
+            except urllib.error.HTTPError as he:
+                body_err = he.read().decode("utf-8", "replace")[:800]
+                err = f"Venice HTTP {he.code}: {body_err}"
+                break
+            total_tokens += used
+            if handle._cancelled or _stopped.get(rid):
+                break
+            if not tool_calls or not allow_shell:
+                break
+
+            api_msgs.append({"role": "assistant", "content": content or None, "tool_calls": tool_calls})
+            for tc in tool_calls:
+                if handle._cancelled or _stopped.get(rid):
+                    break
+                fn = tc.get("function") or {}
+                try:
+                    parsed = json.loads(fn.get("arguments") or "{}")
+                    args = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    args = {}
+                cmd = str(args.get("command") or "").strip()
+                try:
+                    t_sec = max(1, min(120, int(args.get("timeout") or 45)))
+                except (TypeError, ValueError):
+                    t_sec = 45
+                parts.append(f"🔧 {cmd[:140]}")
+                conv["activity"] = f"Running {cmd[:80]}"
+                push_progress(force_push=True)
+                try:
+                    sub = subprocess.Popen(["/bin/zsh", "-lc", cmd], cwd=cwd, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True, start_new_session=True)
+                    handle._sub = sub
+                    try:
+                        out, serr = sub.communicate(timeout=t_sec)
+                        rc = sub.returncode
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(sub.pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                        try:
+                            out, serr = sub.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(sub.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            out, serr = sub.communicate(timeout=5)
+                        rc = -1
+                        serr = (serr or "") + f"\n[Timed out after {t_sec}s]"
+                    finally:
+                        handle._sub = None
+                    res_text = f"exit={rc}\nSTDOUT:\n{(out or '')[:100000]}\nSTDERR:\n{(serr or '')[:20000]}"
+                except Exception as ex:
+                    res_text = f"error: {ex}"
+                api_msgs.append({"role": "tool", "tool_call_id": tc.get("id") or "call_0", "content": redact(res_text)})
+    except Exception as e:
+        if not handle._cancelled:
+            err = f"Venice error: {e}"[:1500]
+    finally:
+        _running.pop(rid, None)
+        _run_sid.pop(rid, None)
+        _started.pop(rid, None)
+
+    cancelled = handle._cancelled or _stopped.pop(rid, False)
+    status = "cancelled" if cancelled else "error" if err else "done"
+    reply = redact(current_reply())
+    conv["tokens"] = int(conv.get("tokens") or 0) + total_tokens
+    link_switch(rid, new_sid)
+    set_doc(path, {"reply": reply, "resultSessionId": new_sid, "status": status, "error": err or "",
+                   "finishedAt": now(), "editedAt": now()},
+            ["reply", "resultSessionId", "status", "error", "finishedAt", "editedAt"])
+    log("done", rid[:8], status, "venice", new_sid[:8])
+    conv["turns"].append({"role": "assistant", "text": reply or (f"⚠️ {err}" if err else ""), "ts": now().isoformat()})
+    conv.update(state="idle", activity="")
+    venice_save(conv)
+    try:
+        if status != "cancelled":
+            last = next((l for l in reversed(reply.splitlines()) if l.strip() and not l.startswith("🔧")), "")
+            ptext = (redact(err)[:200] if err else "") or push_summary(reply)
+            notify(uid, "error" if err else "input" if last.rstrip().endswith("?") else "done",
+                   new_sid, conv.get("title", ""), ptext)
+    except Exception as e:
+        log("notify failed", e)
+    try:
+        scan_sessions(uid, force=new_sid)
+    except Exception as e:
+        log("venice post-scan failed", e)
+
+
 # ---------------------------------------------------------------- running requests
 _running = {}  # request id → Popen (None while starting)
 _wake = threading.Event()  # set when a device writes to the inbox or a turn ends: the main loop polls at once
@@ -2595,8 +3104,8 @@ def run_request(uid, rid, req):
             set_doc(path, {"status": "error", "error": f"Folder not found: {cwd}", "editedAt": now()}, ["status", "error", "editedAt"])
             return
     to = req.get("switchTo")
-    if sid and to in ("claude", "codex", "agy") and to != session_agent(sid) and not (to == "agy" and not CONFIG["agy"]) \
-            and not (to == "codex" and not CONFIG["codex"]):
+    if sid and to in ("claude", "codex", "agy", "venice") and to != session_agent(sid) and not (to == "agy" and not CONFIG["agy"]) \
+            and not (to == "codex" and not CONFIG["codex"]) and not (to == "venice" and not venice_available()):
         # Switch agent mid-chat: a new session of that agent, same folder, opened with a hand-over brief
         access = "-yolo" if profile.endswith("yolo") else ""
         log("switch", rid[:8], "session", sid[:8], session_agent(sid), "→", to)
@@ -2606,6 +3115,8 @@ def run_request(uid, rid, req):
         sid, profile = "", ("claude" if to == "claude" else to) + access
     if (sid and codex_file(sid)) or (not sid and profile.startswith("codex")):
         return run_codex(uid, rid, req, sid, profile, cwd)   # the session's own agent decides, not the app's picker
+    if (sid and venice_file(sid)) or (not sid and profile.startswith("venice")):
+        return run_venice(uid, rid, req, sid, profile, cwd)
     if (sid and agy_file(sid)) or (not sid and profile.startswith("agy") and CONFIG["agy"]):
         return run_agy(uid, rid, req, sid, profile, cwd)
     if profile.startswith("agy"):   # agy picked (e.g. an Open Loop started elsewhere) but this Mac has no agy: Claude runs it
@@ -2985,7 +3496,10 @@ def stop_session(uid, rid, sid, docs):
         if proc:
             _stopped[other] = True
             seal(other)
-            os.killpg(proc.pid, signal.SIGTERM)
+            if getattr(proc, "pid", 0):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.kill()
             stopped += 1
         elif other not in _running and q.get("status") == "pending":
             set_doc(f"clo/{uid}/terminalInbox/{other}", {"status": "cancelled", "editedAt": now()}, ["status", "editedAt"])
@@ -2994,7 +3508,10 @@ def stop_session(uid, rid, sid, docs):
         if proc and _run_sid.get(other) == sid:
             _stopped[other] = True
             seal(other)
-            os.killpg(proc.pid, signal.SIGTERM)
+            if getattr(proc, "pid", 0):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.kill()
             stopped += 1
     log("stop", sid[:8], stopped)
     set_doc(f"clo/{uid}/terminalInbox/{rid}", {"status": "done", "reply": f"Stopped {stopped} turn(s)." if stopped else "No turn is running.",
@@ -3114,7 +3631,7 @@ def poll_inbox(uid):
                 log("stop", rid[:8])
                 _stopped[rid] = True  # app interrupt: report "stopped", not "exit 143"
                 seal(rid)
-                os.killpg(proc.pid, signal.SIGTERM)
+                _stop_proc(proc)
             else:
                 set_doc(f"clo/{uid}/terminalInbox/{rid}", {"status": "cancelled", "editedAt": now()}, ["status", "editedAt"])
             continue
@@ -3139,7 +3656,7 @@ def poll_inbox(uid):
                     log("stop", other[:8], "for", rid[:8])
                     _stopped[other] = True
                     seal(other)
-                    os.killpg(proc.pid, signal.SIGTERM)
+                    _stop_proc(proc)
         for other, osid in list(_run_sid.items()):
             proc = _running.get(other)
             if sid and osid == sid and other in _lingering and proc and other not in _stopped and rid not in _running \
@@ -3158,7 +3675,7 @@ def poll_inbox(uid):
                 # it already answered and only waits on a background task: the new message runs now
                 log("stop", other[:8], "(answered, background task still running) for", rid[:8])
                 _stopped[other] = True
-                os.killpg(proc.pid, signal.SIGTERM)
+                _stop_proc(proc)
         if rid is None:
             continue
         if sid and not fork and sid in _busy_sessions and rid not in _running:
@@ -3178,7 +3695,7 @@ def poll_inbox(uid):
                         log("auto-steer", other[:8], "for", rid[:8])
                         _stopped[other] = True
                         seal(other)
-                        os.killpg(proc.pid, signal.SIGTERM)
+                        _stop_proc(proc)
             held.add(sid)
         if rid in _running or (sid and not fork and sid in _busy_sessions):
             continue  # one turn at a time per session (side branches run alongside); stays pending until free
@@ -3248,7 +3765,10 @@ def prune_missing(uid):
     for d in r.get("documents", []):
         sid, f = d["name"].rsplit("/", 1)[-1], unfields(d)
         # Codex sessions live in ~/.codex, not PROJECTS: pruning them here re-uploaded every one on the next scan, all day
-        if f.get("machine") == CONFIG["machine"] and f.get("agent") not in ("codex", "agy") and not any(PROJECTS.glob(f"*/{sid}.jsonl")):
+        if f.get("machine") == CONFIG["machine"] and (
+            (f.get("agent") == "venice" and not venice_file(sid))
+            or (f.get("agent") not in ("codex", "agy", "venice") and not any(PROJECTS.glob(f"*/{sid}.jsonl")))
+        ):
             api("DELETE", f"https://firestore.googleapis.com/v1/{d['name']}")
             _uploaded.pop(sid, None)
             log("pruned missing session", sid[:8])
@@ -4540,7 +5060,7 @@ def kill_proc(uid, rid, req):
     if own and _running.get(own):  # a RemoteCC turn: stop it the way the app's stop button does (reports "Đã dừng")
         _stopped[own] = True
         seal(own)
-        os.killpg(_running[own].pid, signal.SIGTERM)
+        _stop_proc(_running[own])
     else:
         os.kill(pid, signal.SIGTERM)
         for _ in range(50):
@@ -4574,7 +5094,7 @@ def heartbeat(uid):
             # restart.sh waiting for running turns: new ones are held until then (the app says why they wait)
             "restarting": RESTART.exists(), "runningCount": len([r for r in _running if r not in _injected_ids]), "tools": [t for t in CLI_TOOLS if (HOME / ".local/bin" / t).exists()],
             "procs": _procs_safe(),
-            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch", "widgets", "routines"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + ["models"]})  # app only sends kinds a bridge understands
+            "features": ["inject", "skills", "openLoops", "saved", "child", "suggest", "effort", "environments", "signed", "secrets", "chat", "procs", "changes", "secretFetch", "memory", "github", "switch", "widgets", "routines"] + (["codex"] if CONFIG["codex"] else []) + (["agy"] if CONFIG["agy"] else []) + (["venice"] if venice_available() else []) + ["models"]})  # app only sends kinds a bridge understands
 
 
 def self_update_loop():
@@ -5296,6 +5816,30 @@ def op_project_ask(req, dev):
         return 500, {"error": str(e)[:400]}
 
 
+def op_venice_config(req, dev):
+    enabled = req.get("enabled") if "enabled" in req else None
+    ttl = req.get("ttlHours") if "ttlHours" in req else None
+    cfg = venice_config_write(enabled=enabled, ttl_hours=ttl) if (enabled is not None or ttl is not None) else venice_config_read()
+    uid = _routine_uid["v"]
+    swept = sweep_venice(uid) if (enabled is not None or ttl is not None) else 0
+    count = len(list(VENICE_DIR.glob("*.json"))) if VENICE_DIR.exists() else 0
+    return 200, {**cfg, "count": count, "swept": swept}
+
+
+def op_venice_wipe(req, dev):
+    uid = _routine_uid["v"]
+    running = set(_run_sid.values())
+    deleted = 0
+    if VENICE_DIR.exists():
+        for p in list(VENICE_DIR.glob("*.json")):
+            if p.stem in running:
+                continue
+            venice_delete_session(uid, p.stem)
+            deleted += 1
+    log("venice wipe", deleted, "session(s)")
+    return 200, {"deleted": deleted}
+
+
 TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_widget, "media": op_media, "secret.set": op_secret_set,
               "secret.delete": op_secret_delete, "secret.reveal": op_secret_reveal, "secret.fetch": op_secret_fetch,
               "memory.projects": op_memory_projects, "memory.files": op_memory_files, "memory.write": op_memory_write,
@@ -5307,6 +5851,7 @@ TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_wid
               "routine.list": op_routine_list, "routine.save": op_routine_save,
               "routine.delete": op_routine_delete, "routine.run": op_routine_run,
               "project.list": op_project_list, "project.ask": op_project_ask,
+              "venice.config": op_venice_config, "venice.wipe": op_venice_wipe,
               "app.config": op_app_config, "bundle.get": op_bundle_get}
 
 
