@@ -2061,11 +2061,13 @@ def venice_config_read():
             ttl = VENICE_DEFAULT_CFG["ttlHours"]
         if ttl < 0:
             ttl = 0.0
-        mode = str(d.get("shellMode") or "local").strip().lower()
-        if mode not in ("local", "cloud"):
-            mode = "local"
         u, t = venice_cloud_exec_cfg()
-        return {"enabled": enabled, "ttlHours": ttl, "shellMode": mode, "cloudAvailable": bool(u and t)}
+        cloud_ok = bool(u and t)
+        default_mode = "cloud" if cloud_ok else "local"
+        mode = str(d.get("shellMode") or default_mode).strip().lower()
+        if mode not in ("local", "cloud"):
+            mode = default_mode
+        return {"enabled": enabled, "ttlHours": ttl, "shellMode": mode, "cloudAvailable": cloud_ok}
 
 
 def venice_config_write(enabled=None, ttl_hours=None, shell_mode=None):
@@ -2088,18 +2090,20 @@ def venice_config_write(enabled=None, ttl_hours=None, shell_mode=None):
             cur["ttlHours"] = max(0.0, min(8760.0, t))
         elif "ttlHours" not in cur:
             cur["ttlHours"] = VENICE_DEFAULT_CFG["ttlHours"]
+        u, tok = venice_cloud_exec_cfg()
+        cloud_ok = bool(u and tok)
+        default_mode = "cloud" if cloud_ok else "local"
         if shell_mode is not None:
             m = str(shell_mode).strip().lower()
-            cur["shellMode"] = m if m in ("local", "cloud") else "local"
+            cur["shellMode"] = m if m in ("local", "cloud") else default_mode
         elif "shellMode" not in cur:
-            cur["shellMode"] = "local"
+            cur["shellMode"] = default_mode
         STATE.mkdir(parents=True, exist_ok=True)
         tmp = STATE / ".venice-config.tmp"
         tmp.write_text(json.dumps(cur))
         os.replace(tmp, VENICE_CONFIG_FILE)
-        u, tok = venice_cloud_exec_cfg()
         return {"enabled": bool(cur["enabled"]), "ttlHours": float(cur["ttlHours"]),
-                "shellMode": cur["shellMode"], "cloudAvailable": bool(u and tok)}
+                "shellMode": cur["shellMode"], "cloudAvailable": cloud_ok}
 
 
 def venice_model(req):
