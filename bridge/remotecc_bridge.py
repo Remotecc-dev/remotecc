@@ -5839,6 +5839,55 @@ def op_venice_wipe(req, dev):
     return 200, {"deleted": deleted}
 
 
+def op_session_delete(req, dev):
+    sid = str(req.get("sessionId") or "").strip()
+    if not sid or not re.fullmatch(r"[A-Za-z0-9_.-]{4,128}", sid):
+        return 400, {"error": "Invalid sessionId"}
+    if sid in list(_run_sid.values()):
+        return 409, {"error": "Session is currently running — stop it first"}
+    uid = _routine_uid["v"]
+    deleted = False
+    vf = venice_file(sid)
+    if vf:
+        venice_delete_session(uid, sid)
+        deleted = True
+    else:
+        af = agy_file(sid)
+        if af:
+            try:
+                af.unlink(missing_ok=True)
+                deleted = True
+            except OSError:
+                pass
+        cf = codex_file(sid)
+        if cf:
+            try:
+                cf.unlink(missing_ok=True)
+                deleted = True
+            except OSError:
+                pass
+        for p in PROJECTS.glob(f"*/{sid}.jsonl"):
+            try:
+                p.unlink(missing_ok=True)
+                deleted = True
+            except OSError:
+                pass
+        _uploaded.pop(sid, None)
+        _uploaded_titles.pop(sid, None)
+        if uid:
+            try:
+                api("DELETE", f"{BASE}/clo/{uid}/terminalSessions/{sid}")
+                deleted = True
+            except Exception as e:
+                log("session delete doc failed", sid[:8], e)
+            try:
+                api("DELETE", f"{BASE}/clo/{uid}/terminalPins/{sid}")
+            except Exception:
+                pass
+    log("session.delete", sid[:8], "ok" if deleted else "not-found")
+    return 200, {"ok": True, "deleted": deleted}
+
+
 TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_widget, "media": op_media, "secret.set": op_secret_set,
               "secret.delete": op_secret_delete, "secret.reveal": op_secret_reveal, "secret.fetch": op_secret_fetch,
               "memory.projects": op_memory_projects, "memory.files": op_memory_files, "memory.write": op_memory_write,
@@ -5851,6 +5900,7 @@ TUNNEL_OPS = {"upload": op_upload, "artifact": op_artifact, "widget.get": op_wid
               "routine.delete": op_routine_delete, "routine.run": op_routine_run,
               "project.list": op_project_list, "project.ask": op_project_ask,
               "venice.config": op_venice_config, "venice.wipe": op_venice_wipe,
+              "session.delete": op_session_delete,
               "app.config": op_app_config, "bundle.get": op_bundle_get}
 
 
