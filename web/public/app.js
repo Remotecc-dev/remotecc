@@ -38,6 +38,7 @@ const ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
   lock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  eyeOff: '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
   external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
 };
 function svg(name, size = 16) {
@@ -679,15 +680,177 @@ async function sendBtw(q, thread, answerOf) {
   renderMessages();
 }
 
+// ---------------------------------------------------------------- Hidden sessions (6-digit PIN, salted SHA-256, auto-locks on tab hide)
+const Hidden = {
+  ids: new Set((() => { try { return JSON.parse(localStorage.getItem("clo.hidden.ids") || "[]"); } catch { return []; } })()),
+  unlocked: false,
+  hasPin: () => !!localStorage.getItem("clo.hidden.hash"),
+  isBlocked: (id) => Hidden.ids.has(id) && !Hidden.unlocked,
+  saveIds() { localStorage.setItem("clo.hidden.ids", JSON.stringify([...Hidden.ids])); },
+  async digest(pin, salt) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + ":" + pin));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  },
+  async setPin(pin) {
+    const raw = crypto.getRandomValues(new Uint8Array(16));
+    const salt = [...raw].map((b) => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem("clo.hidden.salt", salt);
+    localStorage.setItem("clo.hidden.hash", await Hidden.digest(pin, salt));
+    Hidden.unlocked = true;
+  },
+  async verify(pin) {
+    const salt = localStorage.getItem("clo.hidden.salt") || "", hash = localStorage.getItem("clo.hidden.hash") || "";
+    if (!salt || !hash) return false;
+    const ok = (await Hidden.digest(pin, salt)) === hash;
+    if (ok) Hidden.unlocked = true;
+    return ok;
+  },
+  hide(id) { Hidden.ids.add(id); Hidden.saveIds(); if (!Hidden.unlocked && S.view.kind === "terminal" && S.view.id === id) openNew(); renderSidebar(); renderTabs(); },
+  unhide(id) { Hidden.ids.delete(id); Hidden.saveIds(); renderSidebar(); renderTabs(); },
+  remove(id) { if (Hidden.ids.delete(id)) Hidden.saveIds(); },
+  lock() {
+    if (!Hidden.unlocked) return;
+    Hidden.unlocked = false;
+    if (S.view.kind === "terminal" && Hidden.ids.has(S.view.id)) openNew();
+    renderSidebar(); renderTabs();
+  },
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden && Hidden.unlocked) Hidden.lock(); });
+
+let hiddenPendingId = null, hiddenMode = "unlock";
+function openHiddenDialog(mode, pendingId = null) {
+  hiddenMode = mode; hiddenPendingId = pendingId;
+  const d = $("hidden-sheet"), pin = $("hidden-pin");
+  $("hidden-title").textContent = mode === "setup" ? "Đặt mã PIN 6 số cho phiên ẩn" : "Mở khoá phiên ẩn";
+  $("hidden-desc").textContent = mode === "setup"
+    ? "Tạo mã PIN 6 số để ẩn phiên khỏi danh sách. Tự động khoá lại khi chuyển tab hoặc đóng trình duyệt."
+    : "Nhập mã PIN 6 số để xem các phiên đã ẩn.";
+  $("hidden-submit").textContent = mode === "setup" ? "Lưu PIN" : "Mở khoá";
+  $("hidden-error").textContent = "";
+  pin.value = "";
+  d.showModal();
+  pin.focus();
+}
+$("hidden-cancel").onclick = () => { hiddenPendingId = null; $("hidden-sheet").close(); };
+$("hidden-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const pin = $("hidden-pin").value.trim();
+  if (!/^\d{6}$/.test(pin)) { $("hidden-error").textContent = "Mã PIN phải gồm đúng 6 chữ số."; return; }
+  if (hiddenMode === "setup") {
+    await Hidden.setPin(pin);
+    if (hiddenPendingId) { Hidden.hide(hiddenPendingId); hiddenPendingId = null; }
+    $("hidden-sheet").close();
+    renderSidebar(); renderTabs();
+  } else {
+    if (await Hidden.verify(pin)) {
+      $("hidden-sheet").close();
+      renderSidebar(); renderTabs();
+    } else {
+      $("hidden-pin").value = "";
+      $("hidden-error").textContent = "Sai mã PIN.";
+      $("hidden-pin").focus();
+    }
+  }
+};
+$("go-hidden").onclick = () => {
+  if (Hidden.unlocked) Hidden.lock();
+  else if (Hidden.hasPin() || Hidden.ids.size) openHiddenDialog("unlock");
+  else openHiddenDialog("setup");
+};
+function toggleHideSession(id) {
+  if (Hidden.ids.has(id)) Hidden.unhide(id);
+  else if (Hidden.hasPin()) Hidden.hide(id);
+  else openHiddenDialog("setup", id);
+}
+
+// ---------------------------------------------------------------- Recent session tabs (drag-and-drop reorder)
+function loadTabOrder() { try { return JSON.parse(localStorage.getItem("clo.tabOrder") || "[]"); } catch { return []; } }
+function saveTabOrder(ids) { localStorage.setItem("clo.tabOrder", JSON.stringify(ids)); }
+let dragTabId = null;
+function renderTabs() {
+  const bar = $("tabbar");
+  if (!bar) return;
+  const visible = S.terminal.filter((s) => !s.background && !Hidden.isBlocked(s.id));
+  if (!visible.length || !["terminal", "terminal-new"].includes(S.view.kind)) { bar.classList.add("hidden"); return; }
+  const order = loadTabOrder();
+  const pos = new Map(order.map((id, i) => [id, i]));
+  const recent = [...visible].sort((a, b) => b.editedAt - a.editedAt).slice(0, 12);
+  if (S.view.kind === "terminal" && !recent.some((s) => s.id === S.view.id)) {
+    const cur = visible.find((s) => s.id === S.view.id);
+    if (cur) recent.unshift(cur);
+  }
+  recent.sort((a, b) => {
+    const ia = pos.has(a.id) ? pos.get(a.id) : 1e9, ib = pos.has(b.id) ? pos.get(b.id) : 1e9;
+    return ia !== ib ? ia - ib : b.editedAt - a.editedAt;
+  });
+  bar.classList.remove("hidden");
+  bar.replaceChildren();
+  for (const s of recent) {
+    const active = S.view.kind === "terminal" && S.view.id === s.id;
+    const chip = el("button", "tab-chip" + (active ? " active" : ""));
+    chip.type = "button"; chip.draggable = true; chip.dataset.sid = s.id;
+    chip.setAttribute("role", "tab"); chip.setAttribute("aria-selected", active ? "true" : "false");
+    chip.title = (s.title || s.id) + " — kéo để đổi vị trí";
+    if (s.working) chip.append(el("span", "tab-dot"));
+    else if (asksYou(s)) chip.append(el("span", "tab-dot ask"));
+    chip.append(el("span", "tab-t", s.title || (s.agent === "venice" ? "Venice" : s.agent === "codex" ? "Codex" : s.agent === "agy" ? "agy" : "Claude")));
+    chip.onclick = () => { if (S.view.kind !== "terminal" || S.view.id !== s.id) openTerminal(s.id); };
+    chip.ondragstart = (e) => { dragTabId = s.id; chip.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", s.id); };
+    chip.ondragover = (e) => { if (!dragTabId || dragTabId === s.id) return; e.preventDefault(); e.dataTransfer.dropEffect = "move"; chip.classList.add("drag-over"); };
+    chip.ondragleave = () => chip.classList.remove("drag-over");
+    chip.ondrop = (e) => {
+      e.preventDefault(); chip.classList.remove("drag-over");
+      if (!dragTabId || dragTabId === s.id) return;
+      const curOrder = recent.map((x) => x.id).filter((x) => x !== dragTabId);
+      const idx = curOrder.indexOf(s.id);
+      curOrder.splice(idx < 0 ? curOrder.length : idx, 0, dragTabId);
+      saveTabOrder(curOrder);
+      renderTabs();
+    };
+    chip.ondragend = () => { dragTabId = null; chip.classList.remove("dragging"); bar.querySelectorAll(".drag-over").forEach((n) => n.classList.remove("drag-over")); };
+    chip.oncontextmenu = (e) => {
+      e.preventDefault(); closeMenu();
+      const m = el("div", "ctx"); m.id = "ctx";
+      const add = (label, fn, cls = "") => { const b = el("button", cls, label); b.onclick = () => { closeMenu(); fn(); }; m.append(b); };
+      add("Đổi tên…", () => rename("terminal", s.id, s.title || ""));
+      add(Hidden.ids.has(s.id) ? "Hiện lại phiên" : "Ẩn phiên", () => toggleHideSession(s.id));
+      if (order.length) add("Đặt lại thứ tự tab", () => { localStorage.removeItem("clo.tabOrder"); renderTabs(); });
+      add("Xoá phiên vĩnh viễn…", () => deleteTerminalSession(s), "danger");
+      document.body.append(m);
+      const r = m.getBoundingClientRect();
+      m.style.left = Math.min(e.clientX, innerWidth - r.width - 8) + "px";
+      m.style.top = Math.min(e.clientY, innerHeight - r.height - 8) + "px";
+    };
+    bar.append(chip);
+  }
+}
+
+async function deleteTerminalSession(it) {
+  if (!confirm(`Xoá vĩnh viễn phiên “${it.title || it.id}” khỏi Mac? Không thể hoàn tác.`)) return;
+  try {
+    await tunnel.op("session.delete", { sessionId: it.id });
+    S.terminal = S.terminal.filter((s) => s.id !== it.id);
+    S.termPins.delete(it.id);
+    Hidden.remove(it.id);
+    localStorage.removeItem("clo.s." + it.id);
+    const ord = loadTabOrder().filter((x) => x !== it.id);
+    if (ord.length) saveTabOrder(ord); else localStorage.removeItem("clo.tabOrder");
+    if (S.view.kind === "terminal" && S.view.id === it.id) openNew();
+    renderSidebar(); renderTabs();
+  } catch (e) { alert("Không xoá được phiên: " + e.message); }
+}
+
 // ---------------------------------------------------------------- sidebar
 function renderSidebar() {
   if (guarded("side-list", renderSidebar)) return;
   const list = $("side-list");
   list.replaceChildren();
+  const hBtn = $("go-hidden");
+  if (hBtn) { hBtn.textContent = Hidden.unlocked ? "Khoá" : "Ẩn"; hBtn.classList.toggle("unlocked", Hidden.unlocked); }
   const chats = [...S.convos.values()].map((c) => ({ kind: "chat", id: c.id, title: c.title, date: tsDate(c.updatedAt),
     sub: `${c.modelRaw?.includes("sonnet") ? "Sonnet" : "Opus"} · ${rel(tsDate(c.updatedAt))}`, pinned: !!c.pinned }));
-  const terms = S.terminal.map((s) => ({ kind: "terminal", id: s.id, title: s.title, date: s.editedAt, working: s.working, asks: asksYou(s), background: !!s.background,
-    bg: s.working ? [] : (s.bgTasks || []), activity: s.activity, sub: `${s.agent === "codex" ? "Codex" : s.agent === "agy" ? "agy" : "Claude Code"} · ${s.machineLabel || s.machine} · ${rel(s.editedAt)}${s.contextTokens ? ` · ${Math.round(s.contextTokens / 1000)}k` : ""}`, pinned: S.termPins.has(s.id) }));
+  const terms = S.terminal.filter((s) => !Hidden.isBlocked(s.id)).map((s) => ({ kind: "terminal", id: s.id, title: s.title, date: s.editedAt, working: s.working, asks: asksYou(s), background: !!s.background, agent: s.agent,
+    bg: s.working ? [] : (s.bgTasks || []), activity: s.activity, sub: `${s.agent === "codex" ? "Codex" : s.agent === "agy" ? "agy" : s.agent === "venice" ? "Venice (Private)" : "Claude Code"} · ${s.machineLabel || s.machine} · ${rel(s.editedAt)}${s.contextTokens ? ` · ${Math.round(s.contextTokens / 1000)}k` : ""}`, pinned: S.termPins.has(s.id) }));
   const q = ($("side-search").value || "").trim().toLowerCase();
   const all = [...chats, ...terms].sort((a, b) => b.date - a.date)
     .filter((x) => !q || [x.title, x.sub, x.activity].some((t) => (t || "").toLowerCase().includes(q)));
@@ -702,7 +865,11 @@ function renderSidebar() {
       const row = el("div", "item" + (S.view.kind === it.kind && S.view.id === it.id ? " active" : ""));
       const ico = el("span", "ico"); ico.append(svg(it.kind === "terminal" ? "terminal" : "chat", 14)); row.append(ico);
       const body = el("div", "body");
-      body.append(el("div", "t", it.title || "Cuộc trò chuyện"));
+      const titleEl = el("div", "t", it.title || "Cuộc trò chuyện");
+      if (it.kind === "terminal" && Hidden.unlocked && Hidden.ids.has(it.id)) {
+        const b = el("span", "hidden-badge"); b.title = "Phiên đang ẩn"; b.append(svg("eyeOff", 12)); titleEl.append(b);
+      }
+      body.append(titleEl);
       if (it.working) body.append(el("div", "activity", it.activity || "Đang làm việc…"));
       else if (it.bg?.length) body.append(el("div", "activity", bgLabel(it.bg)));
       body.append(el("div", "sub", it.sub));
@@ -711,6 +878,11 @@ function renderSidebar() {
       const pin = ibtn("pin", () => togglePin(it.kind, it.id), it.pinned ? "Bỏ ghim" : "Ghim", "row-pin" + (it.pinned ? " on" : ""));
       pin.addEventListener("click", (e) => e.stopPropagation());
       row.append(pin);
+      if (it.kind === "terminal") {
+        const del = ibtn("trash", () => deleteTerminalSession(it), "Xoá phiên vĩnh viễn", "row-del");
+        del.addEventListener("click", (e) => e.stopPropagation());
+        row.append(del);
+      }
       row.onclick = () => { it.kind === "chat" ? openChat(it.id) : openTerminal(it.id); $("sidebar").classList.remove("open"); };
       row.oncontextmenu = (e) => { e.preventDefault(); rowMenu(e, it); };
       list.append(row);
@@ -732,6 +904,7 @@ function renderSidebar() {
   section(`Chạy nền (${bgRuns.length})`, bgRuns, "", !S.bgOpen, () => { S.bgOpen = !S.bgOpen; renderSidebar(); });
   procsSection(list);
   for (const k of ["artifacts", "skills", "saved", "secrets"]) $("go-" + k).classList.toggle("active", S.view.kind === k);
+  renderTabs();
 }
 
 // Every live `claude` on each Mac (bridge heartbeat): RemoteCC turns, Terminal sessions, background agents — stop one.
@@ -980,7 +1153,7 @@ function renderTitle() {
   const v = S.view;
   let title = "", pinned = false;
   if (v.kind === "chat") { const c = S.convos.get(v.id); title = c?.title || ""; pinned = !!c?.pinned; }
-  if (v.kind === "terminal") { title = S.session?.title || (S.session?.agent === "codex" ? "Codex" : S.session?.agent === "agy" ? "agy" : "Claude Code"); pinned = S.termPins.has(v.id); }
+  if (v.kind === "terminal") { title = S.session?.title || (S.session?.agent === "codex" ? "Codex" : S.session?.agent === "agy" ? "agy" : S.session?.agent === "venice" ? "Venice (Private)" : "Claude Code"); pinned = S.termPins.has(v.id); }
   if (v.kind === "terminal-new") title = `Phiên mới · ${v.label}${v.env ? ` · ${v.env.name}` : ""}`;
   if (LIB[v.kind]) title = LIB[v.kind];
   const nb = S.branchRuns.filter((r) => !r.btw).length;
@@ -1015,13 +1188,15 @@ $("rename").onclick = renameCurrent;
 function rowMenu(e, it) {
   closeMenu();
   const m = el("div", "ctx"); m.id = "ctx";
-  const item = (label, fn) => { const b = el("button", null, label); b.onclick = () => { closeMenu(); fn(); }; m.append(b); };
+  const item = (label, fn, cls = "") => { const b = el("button", cls, label); b.onclick = () => { closeMenu(); fn(); }; m.append(b); };
   item(it.pinned ? "Bỏ ghim" : "Ghim", () => togglePin(it.kind, it.id));
   item("Đổi tên…", () => rename(it.kind, it.id, it.title || ""));
   if (it.kind === "terminal") {
+    item(Hidden.ids.has(it.id) ? "Hiện lại phiên" : "Ẩn phiên", () => toggleHideSession(it.id));
     if (it.asks) item("Đánh dấu đã đọc", () => markSeen(it.id));
     item("Chép ID phiên", () => navigator.clipboard.writeText(it.id));
-    item("Chép lệnh resume", () => navigator.clipboard.writeText(`claude --resume ${it.id}`));
+    if (it.agent !== "venice") item("Chép lệnh resume", () => navigator.clipboard.writeText(`claude --resume ${it.id}`));
+    item("Xoá phiên vĩnh viễn…", () => deleteTerminalSession(it), "danger");
   }
   document.body.append(m);
   const r = m.getBoundingClientRect();
@@ -1042,10 +1217,17 @@ $("title").ondblclick = renameCurrent;
 const AGENT_MODELS = {
   claude: [["", "Mac default"], ["claude-opus-5-5", "Opus 5.5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["claude-fable-5-2", "Fable 5.2"], ["claude-haiku-5-5", "Haiku 5.5"]],
   codex: [["", "Mac default"], ["gpt-6-astra", "GPT-6 Astra"], ["gpt-5.6-sol", "GPT-5.6 Sol"], ["gpt-5.6-terra", "GPT-5.6 Terra"], ["gpt-5.6-luna", "GPT-5.6 Luna"]],
-  agy: [["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["flash", "Gemini 3.8 Flash"]],
+  agy: [["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["hydrogen", "Gemini 4 Hydrogen"]],
+  venice: [
+    ["deepseek-v4-1-flash-1214-unrestricted", "DeepSeek 1214 (Private)"],
+    ["deepseek-v4-1-flash-uncensored", "DeepSeek V4.1 Flash (Private)"],
+    ["glm-5-3-flash-uncensored", "GLM 5.3 Flash (Private)"],
+    ["deepseek-v4-pro", "DeepSeek V4 Pro"],
+    ["venice-uncensored-1-2", "Venice 1.2 (24B · Private)"],
+  ],
 };
-const AGENT_LABEL = { claude: "Claude", codex: "Codex", agy: "agy" };
-const agentOf = (profile) => profile.startsWith("codex") ? "codex" : profile.startsWith("agy") ? "agy" : "claude";
+const AGENT_LABEL = { claude: "Claude", codex: "Codex", agy: "agy", venice: "Venice" };
+const agentOf = (profile) => profile.startsWith("codex") ? "codex" : profile.startsWith("agy") ? "agy" : profile.startsWith("venice") ? "venice" : "claude";
 // Model + effort are each chat's own: a pick inside a chat is kept for that chat only (clo.s.<id>); the global keys are
 // the default a new chat starts with. (One global key made a pick in one chat change every other chat.)
 const openSid = () => S.view.kind === "terminal" ? S.view.id : null;
@@ -1068,7 +1250,7 @@ function syncProfiles() {
   const s = v.kind === "terminal" ? (S.session || S.terminal.find((x) => x.id === v.id)) : null;
   const machine = v.kind === "terminal-new" ? v.machine : s?.machine;
   const feats = S.bridges.find((x) => x.machine === machine)?.features || [];
-  const agent = s ? (s.agent === "codex" || s.agent === "agy" ? s.agent : "claude") : null;
+  const agent = s ? (s.agent === "codex" || s.agent === "agy" || s.agent === "venice" ? s.agent : "claude") : null;
   // An open session keeps its agent; the others on that Mac stay listed (picking one opens a new session in the folder).
   const busy = agent && S.inbox.some((r) => ["pending", "running", "cancel", "injected"].includes(r.status));
   const ok = (val) => { const a = agentOf(val); return a === agent || (!busy && (a === "claude" || feats.includes(a))); };
@@ -1080,13 +1262,46 @@ function syncProfiles() {
     sel.value = ok(want) ? want : "claude" + (full ? "-yolo" : "");
   }
   sel.dataset.prev = sel.value;   // what a refused pick goes back to
-  const cur = agentOf(sel.value), other = cur !== "claude";   // Codex and agy have no /compact or child sessions
+  const cur = agentOf(sel.value), other = cur !== "claude";   // Codex, agy, Venice have no /compact or child sessions
   fillModels(cur);
   for (const id of ["compact", "compact-now"]) $(id).classList.toggle("hidden", other);
   $("tmodel").classList.remove("hidden");
   if (other) $("spawn").classList.add("hidden");
-  if (cur === "agy") $("btw-toggle").classList.add("hidden");   // the bridge refuses btw on agy sessions (one turn per conversation)
+  if (cur === "agy" || cur === "venice") $("btw-toggle").classList.add("hidden");
+  const isVenice = cur === "venice";
+  $("venice-row")?.classList.toggle("hidden", !isVenice);
+  $("venice-wipe")?.classList.toggle("hidden", !isVenice);
+  if (isVenice) syncVeniceConfig();
+  if (v.kind === "terminal" || v.kind === "terminal-new") {
+    $("input").placeholder = cur === "venice" ? "Nhắn cho Venice (Private)…" : cur === "codex" ? "Nhắn cho Codex…" : cur === "agy" ? "Nhắn cho agy…" : "Nhắn cho Claude Code…";
+  }
 }
+
+let veniceSynced = false;
+async function syncVeniceConfig() {
+  if (veniceSynced || !tunnel.macOnline) return;
+  veniceSynced = true;
+  try {
+    const r = await tunnel.op("venice.config", {});
+    const sel = $("venice-ttl");
+    if (sel && r && r.ttlHours != null) {
+      const v = String(r.ttlHours);
+      if ([...sel.options].some((o) => o.value === v)) sel.value = v;
+    }
+  } catch { veniceSynced = false; }
+}
+$("venice-ttl")?.addEventListener("change", async () => {
+  try { await tunnel.op("venice.config", { ttlHours: Number($("venice-ttl").value) }); }
+  catch (e) { alert("Không lưu được cấu hình tự xoá: " + e.message); }
+});
+$("venice-wipe")?.addEventListener("click", async () => {
+  if (!confirm("Xoá vĩnh viễn toàn bộ phiên Venice (Private) ngay bây giờ? Không thể hoàn tác.")) return;
+  try {
+    await tunnel.op("venice.wipe", {});
+    if (S.view.kind === "terminal" && S.session?.agent === "venice") openNew();
+    loadTerminalList(true);
+  } catch (e) { alert("Không xoá được: " + e.message); }
+});
 
 // One plan window: "Week 42% ↻09:00 13/12" (Claude, Codex, and agy's own /usage).
 function winSpan(w) {
@@ -1120,7 +1335,9 @@ function renderStatus() {
   const usage = codex ? b?.codexUsage : ag === "claude" ? b?.usage : null, wins = usage?.windows || [];
   if (ag !== "claude") st.append(el("span", "muted", AGENT_LABEL[ag]));
   if (ag !== "claude" && s?.model) st.append(el("span", "muted", s.model));
-  if (ag === "agy") {   // agy: its /usage windows, tokens counted by the bridge, and Google's limit once it's hit
+  if (ag === "venice") {
+    st.append(el("span", "muted", "Private · Zero-log"));
+  } else if (ag === "agy") {   // agy: its /usage windows, tokens counted by the bridge, and Google's limit once it's hit
     const au = b?.agyUsage || {}, fmt = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n || 0);
     st.append(el("span", "muted", "Gemini"));
     for (const w of au.windows || []) st.append(winSpan(w));   // agy's own /usage: quota left per window
@@ -1891,7 +2108,7 @@ for (const [id, key, def] of [["profile", "clo.profile", "claude-yolo"], ["effor
   if (!$(id).value) $(id).value = def;
   $(id).onchange = () => {
     const v = S.view, s = v.kind === "terminal" ? (S.session || S.terminal.find((x) => x.id === v.id)) : null;
-    const was = s ? (s.agent === "codex" || s.agent === "agy" ? s.agent : "claude") : null;
+    const was = s ? (s.agent === "codex" || s.agent === "agy" || s.agent === "venice" ? s.agent : "claude") : null;
     if (id === "profile" && was && agentOf($(id).value) !== was) {
       // Another agent can't continue this conversation: a new session with it in the same folder (like /clear) —
       // never mid-turn, and only where the session's folder is known.

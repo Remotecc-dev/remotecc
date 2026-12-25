@@ -501,3 +501,29 @@ mark.hit { background: #f6d58a; color: inherit; border-radius: 3px; } mark.hit.c
 .faq summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 .faq p { margin: 6px 0 2px; }
 .pair-app { display: block; margin-top: 10px; font-size: 13px; color: var(--accent); text-align: center; }
+
+/* Recent session tabs (drag to reorder) */
+.tabbar { display: flex; align-items: center; gap: 6px; padding: 6px 14px; border-bottom: 1px solid var(--border);
+  background: var(--bg); overflow-x: auto; scrollbar-width: none; flex-shrink: 0; }
+.tabbar::-webkit-scrollbar { display: none; }
+.tab-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 190px; padding: 5px 11px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px;
+  cursor: grab; white-space: nowrap; flex-shrink: 0; user-select: none; transition: border-color .15s, background .15s, opacity .15s; }
+.tab-chip:hover { border-color: var(--accent); }
+.tab-chip.active { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.tab-chip.dragging { opacity: .4; cursor: grabbing; }
+.tab-chip.drag-over { box-shadow: inset 2px 0 0 var(--accent); }
+.tab-chip .tab-t { overflow: hidden; text-overflow: ellipsis; }
+.tab-chip .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; animation: pulse 1.2s ease-in-out infinite; }
+.tab-chip .tab-dot.ask { animation: none; }
+
+/* Hidden sessions & destructive actions */
+.side-link.unlocked { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.item .hidden-badge { font-size: 10.5px; color: var(--muted); margin-left: 4px; vertical-align: middle; }
+.item .row-del { visibility: hidden; margin-top: 1px; color: var(--muted); }
+.item:hover .row-del { visibility: visible; }
+.item .row-del:hover { color: #d33; }
+@media (hover: none) { .item .row-del { visibility: visible; opacity: .45; } }
+.ctx button.danger, .icon.danger { color: #d33; }
+.ctx button.danger:hover { background: color-mix(in srgb, #d33 12%, transparent); }
+#hidden-pin { letter-spacing: 0.35em; text-align: center; font: 600 18px var(--mono); }

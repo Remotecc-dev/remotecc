@@ -184,8 +184,9 @@
       <div class="side-links">
         <button id="go-artifacts" class="side-link">Artifacts</button>
         <button id="go-skills" class="side-link">Skills</button>
-        <button id="go-saved" class="side-link">Saved</button>
+        <button id="go-hidden" class="side-link">Hidden</button>
         <button id="go-secrets" class="side-link">Secrets</button>
+        <button id="go-saved" class="side-link">Saved</button>
       </div>
       <input id="side-search" class="side-search" type="search" placeholder="Search sessions…">
       <div id="side-list" class="side-list"></div>
@@ -215,6 +216,7 @@
           <button id="pin" class="icon" title="Ghim" data-icon="pin"></button>
         </div>
       </header>
+      <div id="tabbar" class="tabbar hidden" role="tablist" aria-label="Recent sessions"></div>
       <div id="findbar" class="findbar hidden">
         <input id="find" type="search" placeholder="Find in conversation…">
         <span id="find-count" class="muted small"></span>
@@ -245,6 +247,8 @@
             <option value="codex" hidden disabled>Codex</option>
             <option value="agy-yolo" hidden disabled>agy · Full access</option>
             <option value="agy" hidden disabled>agy · Standard</option>
+            <option value="venice-yolo" hidden disabled>Venice · Private + Shell</option>
+            <option value="venice" hidden disabled>Venice · Private</option>
           </select>
               </label>
               <label><span>Effort</span>
@@ -267,6 +271,14 @@
           </select>
               </label>
           <button id="compact-now" class="icon hidden" title="Compact the session now (/compact)">Compact now</button>
+              <label id="venice-row" class="hidden"><span>Auto-delete</span>
+          <select id="venice-ttl" title="Permanently delete Private sessions after">
+            <option value="1">1 hour</option><option value="6">6 hours</option>
+            <option value="24" selected>24 hours</option><option value="168">7 days</option>
+            <option value="0">Off</option>
+          </select>
+              </label>
+          <button id="venice-wipe" class="icon hidden danger" title="Permanently delete all Private sessions now">Delete all Private now</button>
             </div>
           </div>
           <button id="vibe-btn" class="icon hidden" title="Vibecoding: gestures + voice"></button>
@@ -315,6 +327,19 @@
     <h3>Command result <span class="muted small">(separate branch, not written to the chat)</span></h3>
     <div id="branch-list"></div>
     <form method="dialog"><button class="link">Close</button></form>
+  </dialog>
+  <dialog id="hidden-sheet" class="sheet">
+    <h3 id="hidden-title">Hidden sessions</h3>
+    <p id="hidden-desc" class="muted small">Enter your 6-digit PIN to show hidden sessions.</p>
+    <form id="hidden-form" autocomplete="off">
+      <label><span id="hidden-label">6-digit PIN</span>
+        <input id="hidden-pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" placeholder="••••••"></label>
+      <p id="hidden-error" class="error"></p>
+      <div class="row">
+        <button type="button" id="hidden-cancel" class="link">Cancel</button>
+        <button type="submit" id="hidden-submit" class="primary">Unlock</button>
+      </div>
+    </form>
   </dialog>
 
   <script src="/beacon.js" defer></script>
