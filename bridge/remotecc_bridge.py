@@ -2111,6 +2111,59 @@ def venice_model(req):
     return m if m in VENICE_MODELS else VENICE_DEFAULT_MODEL
 
 
+_venice_disk_key_lock = threading.Lock()
+_venice_disk_key_cache = None
+
+
+def venice_disk_key():
+    """Return 32-byte AES-256-GCM key from remotecc-secret (Keychain-backed vault), auto-creating once."""
+    global _venice_disk_key_cache
+    with _venice_disk_key_lock:
+        if _venice_disk_key_cache is not None:
+            return _venice_disk_key_cache
+        val = ""
+        try:
+            val = (remotecc_tools.secret_get("VENICE_DISK_KEY") or "").strip()
+        except Exception:
+            val = ""
+        if val:
+            try:
+                raw = base64.b64decode(val)
+                if len(raw) == 32:
+                    _venice_disk_key_cache = raw
+                    return raw
+            except Exception:
+                pass
+        raw = os.urandom(32)
+        try:
+            remotecc_tools.secret_set(
+                "VENICE_DISK_KEY",
+                base64.b64encode(raw).decode("ascii"),
+                label="AES-256-GCM key for Venice sessions on disk",
+            )
+            _venice_disk_key_cache = raw
+            return raw
+        except Exception as e:
+            log("venice disk key save failed", e)
+            return None
+
+
+def _venice_read_file(path):
+    """Read a Venice session file, transparently decrypting AES-256-GCM envelopes."""
+    p = pathlib.Path(path)
+    d = json.loads(p.read_text())
+    if isinstance(d, dict) and d.get("enc") == "aes-256-gcm":
+        key = venice_disk_key()
+        if not key:
+            raise ValueError("Missing VENICE_DISK_KEY to decrypt Venice session")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        nonce = base64.b64decode(d["n"])
+        ct = base64.b64decode(d["c"])
+        pt = AESGCM(key).decrypt(nonce, ct, p.stem.encode("utf-8"))
+        return json.loads(pt.decode("utf-8"))
+    return d
+
+
 def venice_file(sid):
     if not sid or not AGY_ID.fullmatch(sid):
         return None
@@ -2121,23 +2174,45 @@ def venice_file(sid):
 def venice_load(sid):
     f = venice_file(sid)
     try:
-        return json.loads(f.read_text()) if f else None
-    except (OSError, ValueError):
+        return _venice_read_file(f) if f else None
+    except Exception:
         return None
 
 
 def venice_save(d):
     VENICE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(VENICE_DIR, 0o700)
+    except OSError:
+        pass
     d["updatedAt"] = time.time()
+    raw_bytes = json.dumps(d).encode("utf-8")
+    key = venice_disk_key()
+    if key:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        nonce = os.urandom(12)
+        ct = AESGCM(key).encrypt(nonce, raw_bytes, str(d["id"]).encode("utf-8"))
+        out = json.dumps({
+            "enc": "aes-256-gcm",
+            "v": 1,
+            "n": base64.b64encode(nonce).decode("ascii"),
+            "c": base64.b64encode(ct).decode("ascii"),
+        }).encode("utf-8")
+    else:
+        out = raw_bytes
     tmp = VENICE_DIR / f".{d['id']}.tmp"
-    tmp.write_text(json.dumps(d))
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, out)
+    finally:
+        os.close(fd)
     os.replace(tmp, VENICE_DIR / f"{d['id']}.json")
 
 
 def parse_venice(path):
     try:
-        d = json.loads(pathlib.Path(path).read_text())
-    except (OSError, ValueError):
+        d = _venice_read_file(path)
+    except Exception:
         return None
     turns = [t for t in d.get("turns") or [] if t.get("text")]
     if not turns:
@@ -2155,9 +2230,9 @@ def venice_delete_session(uid, sid):
     rids = []
     try:
         if f.exists():
-            d = json.loads(f.read_text())
+            d = _venice_read_file(f)
             rids = [str(r) for r in (d.get("rids") or []) if r]
-    except (OSError, ValueError):
+    except Exception:
         pass
     try:
         f.unlink(missing_ok=True)
