@@ -512,7 +512,7 @@ def _routine_run_sync_locked(rid, r, agy_bin=None, claude_bin=None, agy_model="g
         stdin_data = None
     proc = None
     text = ""
-    started_iso = datetime.now(timezone.utc).isoformat()
+    started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         proc = subprocess.Popen(
             cmd, cwd=cwd, env=run_env,
@@ -543,7 +543,7 @@ def _routine_run_sync_locked(rid, r, agy_bin=None, claude_bin=None, agy_model="g
         try:
             agy_dir = pathlib.Path.home() / ".remotecc" / "agy"
             agy_dir.mkdir(parents=True, exist_ok=True)
-            finished_iso = datetime.now(timezone.utc).isoformat()
+            finished_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             reply_body = (redact_fn(text) if redact_fn else text) or summary
             title = f"{r.get('icon') or '⏰'} {r.get('name') or 'Routine'}"
             doc_obj = {
