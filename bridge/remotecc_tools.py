@@ -38,7 +38,7 @@ WIDGETS = DIR / "widgets"
 WIDGET_ID = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
 ROUTINES = DIR / "routines.json"
 ROUTINE_ID = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
-ROUTINE_SCHEDULES = ("hourly", "every_2h", "every_4h", "every_6h", "daily", "weekdays", "weekly", "manual")
+ROUTINE_SCHEDULES = ("hourly", "every_2h", "every_4h", "every_6h", "every_12h", "daily", "weekdays", "weekly", "manual")
 ROUTINE_AGENTS = ("agy", "claude")
 ROUTINE_STATUSES = ("", "running", "done", "error")
 MAX_ROUTINES = 50
@@ -243,8 +243,8 @@ def routine_compute_next(r, now_ts=None):
         if cand.timestamp() <= base_ts:
             cand += dt.timedelta(hours=1)
         return int(cand.timestamp())
-    if sched in ("every_2h", "every_4h", "every_6h"):
-        step = 2 if sched == "every_2h" else 4 if sched == "every_4h" else 6
+    if sched in ("every_2h", "every_4h", "every_6h", "every_12h"):
+        step = {"every_2h": 2, "every_4h": 4, "every_6h": 6, "every_12h": 12}[sched]
         cand = dt.datetime(d.year, d.month, d.day, hour % step, minute)
         while cand.timestamp() <= base_ts:
             cand += dt.timedelta(hours=step)
@@ -313,6 +313,8 @@ def routine_save(spec, rid=""):
             sched = "every_2h"
         elif sched in ("interval_4h", "4h"):
             sched = "every_4h"
+        elif sched in ("interval_12h", "12h"):
+            sched = "every_12h"
         if sched not in ROUTINE_SCHEDULES:
             raise ValueError(f"Invalid schedule: {sched}")
         hour = _routine_int(spec["hour"] if "hour" in spec else existing.get("hour", 8), 8, 0, 23, "hour")
