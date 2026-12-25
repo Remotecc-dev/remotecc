@@ -1917,6 +1917,7 @@ VENICE_CONFIG_FILE = STATE / "venice-config.json"
 VENICE_DEFAULT_CFG = {"enabled": True, "ttlHours": 24.0}
 _venice_cfg_lock = threading.Lock()
 _venice_key_cache = {"at": 0.0, "val": ""}
+_venice_cloud_cache = {"at": 0.0, "url": "", "tok": ""}
 VENICE_TOOLS = [{
     "type": "function",
     "function": {
@@ -2007,6 +2008,46 @@ def venice_available():
     return bool(venice_api_key())
 
 
+def venice_cloud_exec_cfg():
+    env_u = (os.environ.get("VENICE_CLOUD_EXEC_URL") or "").strip()
+    env_t = (os.environ.get("VENICE_CLOUD_EXEC_TOKEN") or "").strip()
+    if env_u and env_t:
+        return env_u, env_t
+    now_t = time.time()
+    if now_t - _venice_cloud_cache["at"] < 30:
+        return _venice_cloud_cache["url"], _venice_cloud_cache["tok"]
+    u, t = env_u, env_t
+    try:
+        if not u:
+            u = (remotecc_tools.secret_get("VENICE_CLOUD_EXEC_URL") or "").strip()
+        if not t:
+            t = (remotecc_tools.secret_get("VENICE_CLOUD_EXEC_TOKEN") or "").strip()
+    except Exception:
+        pass
+    _venice_cloud_cache.update(at=now_t, url=u, tok=t)
+    return u, t
+
+
+def _venice_cloud_exec(cmd, timeout_sec):
+    url, tok = venice_cloud_exec_cfg()
+    if not url or not tok:
+        return -1, "", "Cloud shell endpoint is not configured (VENICE_CLOUD_EXEC_URL / VENICE_CLOUD_EXEC_TOKEN)"
+    body = json.dumps({"command": cmd, "timeout": int(timeout_sec)}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "User-Agent": "remotecc-bridge",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=int(timeout_sec) + 20) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    return int(data.get("exitCode", 0)), str(data.get("stdout") or ""), str(data.get("stderr") or "")
+
+
 def venice_config_read():
     with _venice_cfg_lock:
         try:
@@ -2020,10 +2061,14 @@ def venice_config_read():
             ttl = VENICE_DEFAULT_CFG["ttlHours"]
         if ttl < 0:
             ttl = 0.0
-        return {"enabled": enabled, "ttlHours": ttl}
+        mode = str(d.get("shellMode") or "local").strip().lower()
+        if mode not in ("local", "cloud"):
+            mode = "local"
+        u, t = venice_cloud_exec_cfg()
+        return {"enabled": enabled, "ttlHours": ttl, "shellMode": mode, "cloudAvailable": bool(u and t)}
 
 
-def venice_config_write(enabled=None, ttl_hours=None):
+def venice_config_write(enabled=None, ttl_hours=None, shell_mode=None):
     with _venice_cfg_lock:
         cur = {}
         try:
@@ -2043,11 +2088,18 @@ def venice_config_write(enabled=None, ttl_hours=None):
             cur["ttlHours"] = max(0.0, min(8760.0, t))
         elif "ttlHours" not in cur:
             cur["ttlHours"] = VENICE_DEFAULT_CFG["ttlHours"]
+        if shell_mode is not None:
+            m = str(shell_mode).strip().lower()
+            cur["shellMode"] = m if m in ("local", "cloud") else "local"
+        elif "shellMode" not in cur:
+            cur["shellMode"] = "local"
         STATE.mkdir(parents=True, exist_ok=True)
         tmp = STATE / ".venice-config.tmp"
         tmp.write_text(json.dumps(cur))
         os.replace(tmp, VENICE_CONFIG_FILE)
-        return {"enabled": bool(cur["enabled"]), "ttlHours": float(cur["ttlHours"])}
+        u, tok = venice_cloud_exec_cfg()
+        return {"enabled": bool(cur["enabled"]), "ttlHours": float(cur["ttlHours"]),
+                "shellMode": cur["shellMode"], "cloudAvailable": bool(u and tok)}
 
 
 def venice_model(req):
@@ -2267,10 +2319,22 @@ def run_venice(uid, rid, req, sid, profile, cwd):
     effort_map = {"low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "none": "none"}
     effort = effort_map.get(effort_raw) if model in VENICE_REASONING_MODELS else None
 
+    vcfg = venice_config_read()
+    use_cloud_shell = allow_shell and vcfg.get("shellMode") == "cloud" and vcfg.get("cloudAvailable")
+    if use_cloud_shell:
+        shell_hint = (
+            "You have a `run_shell` tool running inside an isolated Linux cloud container "
+            "(NOT the user's local Mac; has bash, curl, dig, whois, ping, nmap, python3, git, jq, nc; workspace /tmp/work). "
+            "Use it whenever checking live websites, DNS, network, or running scripts instead of guessing. "
+        )
+    elif allow_shell:
+        shell_hint = f"You have a `run_shell` tool running on this Mac in `{cwd}`. Use it whenever checking live websites, DNS, network, files, or running commands instead of guessing. "
+    else:
+        shell_hint = ""
     sys_prompt = (
         "You are an uncensored, direct assistant running via Venice.ai (zero data retention). "
         "Reply in the user's language (Vietnamese if they write Vietnamese). "
-        + (f"You have a `run_shell` tool running on this Mac in `{cwd}`. Use it whenever checking live websites, DNS, network, files, or running commands instead of guessing. " if allow_shell else "")
+        + shell_hint
         + NOTIFY_HINT
     )
     api_msgs = [{"role": "system", "content": sys_prompt}]
@@ -2342,33 +2406,36 @@ def run_venice(uid, rid, req, sid, profile, cwd):
                     t_sec = max(1, min(120, int(args.get("timeout") or 45)))
                 except (TypeError, ValueError):
                     t_sec = 45
-                parts.append(f"🔧 {cmd[:140]}")
-                conv["activity"] = f"Running {cmd[:80]}"
+                parts.append(f"🔧 [cloud] {cmd[:132]}" if use_cloud_shell else f"🔧 {cmd[:140]}")
+                conv["activity"] = f"Running {'[cloud] ' if use_cloud_shell else ''}{cmd[:80]}"
                 push_progress(force_push=True)
                 try:
-                    sub = subprocess.Popen(["/bin/zsh", "-lc", cmd], cwd=cwd, stdout=subprocess.PIPE,
-                                           stderr=subprocess.PIPE, text=True, start_new_session=True)
-                    handle._sub = sub
-                    try:
-                        out, serr = sub.communicate(timeout=t_sec)
-                        rc = sub.returncode
-                    except subprocess.TimeoutExpired:
+                    if use_cloud_shell:
+                        rc, out, serr = _venice_cloud_exec(cmd, t_sec)
+                    else:
+                        sub = subprocess.Popen(["/bin/zsh", "-lc", cmd], cwd=cwd, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+                        handle._sub = sub
                         try:
-                            os.killpg(sub.pid, signal.SIGTERM)
-                        except OSError:
-                            pass
-                        try:
-                            out, serr = sub.communicate(timeout=5)
+                            out, serr = sub.communicate(timeout=t_sec)
+                            rc = sub.returncode
                         except subprocess.TimeoutExpired:
                             try:
-                                os.killpg(sub.pid, signal.SIGKILL)
+                                os.killpg(sub.pid, signal.SIGTERM)
                             except OSError:
                                 pass
-                            out, serr = sub.communicate(timeout=5)
-                        rc = -1
-                        serr = (serr or "") + f"\n[Timed out after {t_sec}s]"
-                    finally:
-                        handle._sub = None
+                            try:
+                                out, serr = sub.communicate(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    os.killpg(sub.pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                out, serr = sub.communicate(timeout=5)
+                            rc = -1
+                            serr = (serr or "") + f"\n[Timed out after {t_sec}s]"
+                        finally:
+                            handle._sub = None
                     res_text = f"exit={rc}\nSTDOUT:\n{(out or '')[:100000]}\nSTDERR:\n{(serr or '')[:20000]}"
                 except Exception as ex:
                     res_text = f"error: {ex}"
@@ -5818,7 +5885,9 @@ def op_project_ask(req, dev):
 def op_venice_config(req, dev):
     enabled = req.get("enabled") if "enabled" in req else None
     ttl = req.get("ttlHours") if "ttlHours" in req else None
-    cfg = venice_config_write(enabled=enabled, ttl_hours=ttl) if (enabled is not None or ttl is not None) else venice_config_read()
+    shell_mode = req.get("shellMode") if "shellMode" in req else None
+    changed = enabled is not None or ttl is not None or shell_mode is not None
+    cfg = venice_config_write(enabled=enabled, ttl_hours=ttl, shell_mode=shell_mode) if changed else venice_config_read()
     uid = _routine_uid["v"]
     swept = sweep_venice(uid) if (enabled is not None or ttl is not None) else 0
     count = len(list(VENICE_DIR.glob("*.json"))) if VENICE_DIR.exists() else 0

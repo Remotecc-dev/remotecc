@@ -1269,6 +1269,7 @@ function syncProfiles() {
   if (other) $("spawn").classList.add("hidden");
   if (cur === "agy" || cur === "venice") $("btw-toggle").classList.add("hidden");
   const isVenice = cur === "venice";
+  $("venice-shell-row")?.classList.toggle("hidden", !isVenice || !veniceCloudAvailable);
   $("venice-row")?.classList.toggle("hidden", !isVenice);
   $("venice-wipe")?.classList.toggle("hidden", !isVenice);
   if (isVenice) syncVeniceConfig();
@@ -1277,7 +1278,7 @@ function syncProfiles() {
   }
 }
 
-let veniceSynced = false;
+let veniceSynced = false, veniceShellMode = "local", veniceCloudAvailable = false;
 async function syncVeniceConfig() {
   if (veniceSynced || !tunnel.macOnline) return;
   veniceSynced = true;
@@ -1288,8 +1289,26 @@ async function syncVeniceConfig() {
       const v = String(r.ttlHours);
       if ([...sel.options].some((o) => o.value === v)) sel.value = v;
     }
+    veniceCloudAvailable = !!r?.cloudAvailable;
+    veniceShellMode = r?.shellMode === "cloud" && veniceCloudAvailable ? "cloud" : "local";
+    const sSel = $("venice-shell");
+    if (sSel) sSel.value = veniceShellMode;
+    const isVenice = agentOf($("profile").value) === "venice";
+    $("venice-shell-row")?.classList.toggle("hidden", !isVenice || !veniceCloudAvailable);
+    if (isVenice) renderStatus();
   } catch { veniceSynced = false; }
 }
+$("venice-shell")?.addEventListener("change", async () => {
+  const mode = $("venice-shell").value;
+  try {
+    const r = await tunnel.op("venice.config", { shellMode: mode });
+    veniceShellMode = r?.shellMode === "cloud" ? "cloud" : "local";
+    renderStatus();
+  } catch (e) {
+    $("venice-shell").value = veniceShellMode;
+    alert("Không lưu được chế độ Shell: " + e.message);
+  }
+});
 $("venice-ttl")?.addEventListener("change", async () => {
   try { await tunnel.op("venice.config", { ttlHours: Number($("venice-ttl").value) }); }
   catch (e) { alert("Không lưu được cấu hình tự xoá: " + e.message); }
@@ -1336,7 +1355,7 @@ function renderStatus() {
   if (ag !== "claude") st.append(el("span", "muted", AGENT_LABEL[ag]));
   if (ag !== "claude" && s?.model) st.append(el("span", "muted", s.model));
   if (ag === "venice") {
-    st.append(el("span", "muted", "Private · Zero-log"));
+    st.append(el("span", "muted", veniceShellMode === "cloud" ? "Private · Cloud Run" : "Private · Zero-log"));
   } else if (ag === "agy") {   // agy: its /usage windows, tokens counted by the bridge, and Google's limit once it's hit
     const au = b?.agyUsage || {}, fmt = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n || 0);
     st.append(el("span", "muted", "Gemini"));

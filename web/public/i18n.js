@@ -371,6 +371,7 @@ const P = [
   [/^Xoá vĩnh viễn phiên “(.*)” khỏi Mac\? Không thể hoàn tác\.$/s, "Permanently delete session “$1” from your Mac? This cannot be undone."],
   [/^Không xoá được phiên: (.*)$/s, "Couldn't delete session: $1"],
   [/^Không lưu được cấu hình tự xoá: (.*)$/s, "Couldn't save auto-delete setting: $1"],
+  [/^Không lưu được chế độ Shell: (.*)$/s, "Couldn't save shell mode: $1"],
   [/^Không xoá được: (.*)$/s, "Couldn't delete: $1"],
   [/^(.*) — kéo để đổi vị trí$/s, "$1 — drag to reorder"],
   [/^(\d+) phút trước$/, "$1 min ago"], [/^(\d+) giờ trước$/, "$1 h ago"], [/^(\d+) ngày trước$/, "$1 d ago"],
