@@ -511,6 +511,8 @@ def _routine_run_sync_locked(rid, r, agy_bin=None, claude_bin=None, agy_model="g
         cmd = [bin_path, "--output-format", "json", "--model", agy_model] + perm + ["--print=" + prompt]
         stdin_data = None
     proc = None
+    text = ""
+    started_iso = datetime.now(timezone.utc).isoformat()
     try:
         proc = subprocess.Popen(
             cmd, cwd=cwd, env=run_env,
@@ -535,6 +537,32 @@ def _routine_run_sync_locked(rid, r, agy_bin=None, claude_bin=None, agy_model="g
         status, summary, sid = "error", f"Timed out after {int(timeout)}s", ""
     except OSError as e:
         status, summary, sid = "error", _routine_summary(str(e), redact_fn=redact_fn), ""
+    # Persist agy routine runs into ~/.remotecc/agy/<sid>.json so the bridge syncs them to
+    # terminalSessions and tapping the push notification opens the full report in the app/web.
+    if agent != "claude" and sid and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", sid):
+        try:
+            agy_dir = pathlib.Path.home() / ".remotecc" / "agy"
+            agy_dir.mkdir(parents=True, exist_ok=True)
+            finished_iso = datetime.now(timezone.utc).isoformat()
+            reply_body = (redact_fn(text) if redact_fn else text) or summary
+            title = f"{r.get('icon') or '⏰'} {r.get('name') or 'Routine'}"
+            doc_obj = {
+                "id": sid,
+                "title": title,
+                "cwd": cwd,
+                "model": agy_model,
+                "state": "idle",
+                "activity": "",
+                "turns": [
+                    {"role": "user", "text": prompt, "ts": started_iso},
+                    {"role": "assistant", "text": reply_body, "ts": finished_iso},
+                ],
+            }
+            tmp = agy_dir / f".{sid}.tmp"
+            tmp.write_text(json.dumps(doc_obj))
+            os.replace(tmp, agy_dir / f"{sid}.json")
+        except OSError:
+            pass
     latest = routine_get(rid)
     if not latest:
         return None
