@@ -2395,10 +2395,9 @@ def run_venice(uid, rid, req, sid, profile, cwd):
     venice_save(conv)
     try:
         if status != "cancelled":
-            last = next((l for l in reversed(reply.splitlines()) if l.strip() and not l.startswith("🔧")), "")
-            ptext = (redact(err)[:200] if err else "") or push_summary(reply)
-            notify(uid, "error" if err else "input" if last.rstrip().endswith("?") else "done",
-                   new_sid, conv.get("title", ""), ptext)
+            # Never leak Venice titles or reply content into APNs / lock-screen push notifications
+            notify(uid, "error" if err else "done", new_sid, "Private session",
+                   "Private turn failed" if err else "New private reply")
     except Exception as e:
         log("notify failed", e)
     try:
