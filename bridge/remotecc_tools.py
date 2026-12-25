@@ -537,32 +537,54 @@ def _routine_run_sync_locked(rid, r, agy_bin=None, claude_bin=None, agy_model="g
         status, summary, sid = "error", f"Timed out after {int(timeout)}s", ""
     except OSError as e:
         status, summary, sid = "error", _routine_summary(str(e), redact_fn=redact_fn), ""
-    # Persist agy routine runs into ~/.remotecc/agy/<sid>.json so the bridge syncs them to
-    # terminalSessions and tapping the push notification opens the full report in the app/web.
-    if agent != "claude" and sid and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", sid):
-        try:
-            agy_dir = pathlib.Path.home() / ".remotecc" / "agy"
-            agy_dir.mkdir(parents=True, exist_ok=True)
-            finished_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            reply_body = (redact_fn(text) if redact_fn else text) or summary
-            title = f"{r.get('icon') or '⏰'} {r.get('name') or 'Routine'}"
-            doc_obj = {
-                "id": sid,
-                "title": title,
-                "cwd": cwd,
-                "model": agy_model,
-                "state": "idle",
-                "activity": "",
-                "turns": [
-                    {"role": "user", "text": prompt, "ts": started_iso},
+    # Persist agy routine runs into ONE single session per routine (~/.remotecc/agy/<canonical_sid>.json),
+    # appending each run as a new turn so routines never clutter the session list with duplicates.
+    _uuid_re = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    if agent != "claude":
+        prev_sid = str(r.get("lastSessionId") or "").strip()
+        agy_dir = pathlib.Path.home() / ".remotecc" / "agy"
+        if prev_sid and re.fullmatch(_uuid_re, prev_sid) and (agy_dir / f"{prev_sid}.json").is_file():
+            canonical_sid = prev_sid
+        elif sid and re.fullmatch(_uuid_re, sid):
+            canonical_sid = sid
+        else:
+            canonical_sid = prev_sid if re.fullmatch(_uuid_re, prev_sid) else ""
+        if canonical_sid:
+            sid = canonical_sid
+            try:
+                agy_dir.mkdir(parents=True, exist_ok=True)
+                dest = agy_dir / f"{canonical_sid}.json"
+                existing_turns = []
+                if dest.is_file():
+                    try:
+                        prev_doc = json.loads(dest.read_text())
+                        if isinstance(prev_doc.get("turns"), list):
+                            existing_turns = prev_doc["turns"]
+                    except (OSError, ValueError):
+                        existing_turns = []
+                finished_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                local_stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+                reply_body = (redact_fn(text) if redact_fn else text) or summary
+                title = f"{r.get('icon') or '⏰'} {r.get('name') or 'Routine'}"
+                user_label = f"⏰ [{local_stamp}] {title}" if existing_turns else prompt
+                turns = (existing_turns + [
+                    {"role": "user", "text": user_label, "ts": started_iso},
                     {"role": "assistant", "text": reply_body, "ts": finished_iso},
-                ],
-            }
-            tmp = agy_dir / f".{sid}.tmp"
-            tmp.write_text(json.dumps(doc_obj))
-            os.replace(tmp, agy_dir / f"{sid}.json")
-        except OSError:
-            pass
+                ])[-80:]
+                doc_obj = {
+                    "id": canonical_sid,
+                    "title": title,
+                    "cwd": cwd,
+                    "model": agy_model,
+                    "state": "idle",
+                    "activity": "",
+                    "turns": turns,
+                }
+                tmp = agy_dir / f".{canonical_sid}.tmp"
+                tmp.write_text(json.dumps(doc_obj))
+                os.replace(tmp, dest)
+            except OSError:
+                pass
     latest = routine_get(rid)
     if not latest:
         return None
